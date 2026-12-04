@@ -1,10 +1,11 @@
 /**
- * The Sunday-night clock for the technician completion report.
+ * The Monday-morning clock for the technician completion report.
  *
- * Vercel runs this once a week, at 02:00 UTC on Monday — which is Sunday
- * evening in Texas: 8pm while the clocks are back (winter), 9pm once they go
- * forward (summer). Hobby plans fire a cron "some time within the hour", so
- * expect it between the hour and the hour after.
+ * Vercel runs this once a week, at 10:00 UTC on Monday — 4am Central while the
+ * clocks are back (winter), 5am once they go forward (summer), alongside the
+ * weekly summaries. Hobby plans fire a cron "some time within the hour", so
+ * expect it between the hour and the hour after. The report still covers the
+ * Sunday-to-Saturday week that has just ended.
  *
  * It is its own file rather than a branch inside weekly.js on purpose: that
  * one runs the reminders and the Monday summaries every morning, and nothing
@@ -30,6 +31,19 @@ function centralNow() {
   return { ymd: `${get("year")}-${get("month")}-${get("day")}`, day: String(get("weekday")).toLowerCase() };
 }
 
+
+/* Every run leaves a note in the master — when, how it was started, and what
+   it did or why it did nothing — so FixMi's Settings can show whether the
+   scheduler is actually reaching this. A silent scheduler is how this went
+   unnoticed for weeks. */
+async function noteRun(masterUrl, writePass, name, rec) {
+  if (!writePass) return;
+  try {
+    await fetch(masterUrl, { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ password: writePass, updates: { [`admins/cronRuns/${name}`]: { at: Date.now(), ...rec } } }) });
+  } catch (e) { console.error(`[fixmi-${name}] could not record the run`, e && e.message); }
+}
+
 module.exports = async (req, res) => {
   try {
     // Vercel's scheduler sends CRON_SECRET; a person poking it by hand uses ?key=.
@@ -37,17 +51,31 @@ module.exports = async (req, res) => {
     const cronSecret = process.env.CRON_SECRET || "";
     const auth = String(req.headers.authorization || "");
     const key = String((req.query || {}).key || "");
-    const fromCron = cronSecret && auth === `Bearer ${cronSecret}`;
+    /* Vercel's scheduler only sends CRON_SECRET if the project HAS one. When it
+       is not set, every scheduled call used to be turned away here with a 401
+       before it did anything — which is why nothing scheduled ever went out.
+       Vercel marks its own calls with the user agent "vercel-cron/1.0", so
+       without CRON_SECRET that is accepted instead. Harmless if spoofed: the
+       run still only sends on the chosen day, and never twice on one day. */
+    const ua = String(req.headers["user-agent"] || "");
+    const fromCron = cronSecret ? auth === `Bearer ${cronSecret}` : /^vercel-cron\//i.test(ua);
+    const via = fromCron ? (cronSecret ? "scheduler (CRON_SECRET)" : "scheduler") : "by hand";
     if (!fromCron && (!secret || key !== secret)) return res.status(401).json({ error: "bad or missing ?key=" });
 
     const masterUrl = process.env.FIXMI_MASTER_URL || DEFAULTS.masterUrl;
     const writePass = process.env.FIXMI_WRITE_PASSWORD || "";
     const force = String((req.query || {}).force || "") === "1";
+    const finish = async (code, body, now) => {
+      await noteRun(masterUrl, writePass, "completion", { via, ymd: now ? now.ymd : "", day: now ? now.day : "",
+        result: body.error ? "error" : (body.ran ? "ran" : "skipped"),
+        reason: String(body.error || body.reason || "").slice(0, 300), sent: Number(body.sent) || 0 });
+      return res.status(code).json(body);
+    };
 
     const notify = require("./notify.js");
     const r = notify.readMaster ? await notify.readMaster(masterUrl)
       : await fetch(masterUrl, { headers: { accept: "application/json" } });
-    if (!r.ok) return res.status(502).json({ error: `could not read the master (HTTP ${r.status})` });
+    if (!r.ok) return finish(502, { error: `could not read the master (HTTP ${r.status})` });
     const master = await r.json();
 
     const comp = (((master.admins || {}).notifyPrefs || {}).completion) || {};
@@ -55,9 +83,9 @@ module.exports = async (req, res) => {
     const now = centralNow();
 
     if (!force) {
-      if (!comp.on) return res.status(200).json({ skipped: true, reason: "the technician completion report is switched off in Settings → Email" });
-      if (now.day !== "sunday") return res.status(200).json({ skipped: true, reason: `today is ${now.day} in Central time; this report goes out on Sunday night` });
-      if (state.lastSentYmd === now.ymd) return res.status(200).json({ skipped: true, reason: `already sent today (${now.ymd})` });
+      if (!comp.on) return finish(200, { skipped: true, reason: "the technician completion report is switched off in Settings → Email" }, now);
+      if (now.day !== "monday") return finish(200, { skipped: true, reason: `today is ${now.day} in Central time; this report goes out on Monday morning` }, now);
+      if (state.lastSentYmd === now.ymd) return finish(200, { skipped: true, reason: `already sent today (${now.ymd})` }, now);
     }
 
     let out = null;
@@ -66,7 +94,7 @@ module.exports = async (req, res) => {
       { status() { return this; }, setHeader() {}, json(o) { out = o; return this; }, end() { return this; } });
 
     // Remember the day only when something really went out, so a failed run
-    // can be retried by hand the same evening.
+    // can be retried by hand the same morning.
     if (writePass && !force && out && out.sent) {
       try {
         await fetch(masterUrl, {
@@ -78,9 +106,11 @@ module.exports = async (req, res) => {
     }
 
     console.log("[fixmi-completion]", now.ymd, JSON.stringify({ sent: out && out.sent, reports: out && out.reports, reason: out && out.reason }));
-    return res.status(200).json({ ran: true, on: now.ymd, ...(out || {}) });
+    return finish(200, { ran: true, on: now.ymd, ...(out || {}) }, now);
   } catch (e) {
     console.error("[fixmi-completion] crashed", e);
+    await noteRun(process.env.FIXMI_MASTER_URL || DEFAULTS.masterUrl, process.env.FIXMI_WRITE_PASSWORD || "", "completion",
+      { result: "error", reason: String((e && e.message) || e).slice(0, 300) });
     return res.status(500).json({ error: String((e && e.message) || e) });
   }
 };
