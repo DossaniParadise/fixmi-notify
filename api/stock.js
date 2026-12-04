@@ -4,6 +4,10 @@
  * POST /api/stock   (called by FixMi in the browser)
  *   { secret, items:[itemId…], techId?, ticketId?, shortId?, actorName? }
  *       Look at these items and email about any that are low or out.
+ *   { secret, summary:true, techId, actorName, changes:[…] }
+ *       A technician's visit to Inventory: one email listing what they
+ *       restocked, recounted, added, edited or removed, to the addresses typed
+ *       in FixMi (or Overwatch). Each change is checked against the master.
  *   { secret, test:true, to:"you@…" }   one sample email to a known address
  *   { secret, ping:true }               what this function can see (no email)
  *
@@ -150,6 +154,74 @@ function body({ master, rows, ctx, appUrl, test, person }) {
   return { subject, html, text };
 }
 
+/* ---- a technician's update summary ---- */
+function summaryRows(master, changes) {
+  const stock = (master.admins || {}).stock || {}, items = stock.items || {};
+  const rows = [], dropped = [];
+  for (const ch of changes) {
+    if (!ch || typeof ch !== "object") continue;
+    const id = String(ch.item || ""); if (!/^[A-Za-z0-9_-]{1,64}$/.test(id)) { dropped.push({ ch, why: "bad id" }); continue; }
+    const it = items[id];
+    if (ch.kind === "remove") {
+      if (it) { dropped.push({ id, why: "still there" }); continue; }
+      rows.push({ loc: String(ch.loc || ""), name: String(ch.name || "An item").slice(0, 120), what: `Removed from the list${Number(ch.left) > 0 ? ` (the count said ${Number(ch.left)})` : ""}`, now: "—", it: null });
+      continue;
+    }
+    if (!it) { dropped.push({ id, why: "no such item" }); continue; }
+    const n = count(it), now = `${Math.max(0, n)}${pack(it) > 1 && n >= pack(it) ? ` (${qtyText(it, n)})` : ""}`;
+    if (ch.kind === "restock" || ch.kind === "count" || ch.kind === "new") {
+      const m = (it.moves || {})[String(ch.mid || "")];
+      if (!m) { dropped.push({ id, why: "change not found" }); continue; }
+      const d = Number(m.d) || 0;
+      const what = ch.kind === "restock" ? `Restocked +${d}`
+        : ch.kind === "new" ? `Added to the list, starting at ${d}`
+        : `Count corrected ${d > 0 ? "+" : ""}${d}`;
+      rows.push({ loc: it.loc, name: it.name, what: what + (m.n ? ` — “${String(m.n).slice(0, 140)}”` : ""), now, it, n });
+    } else if (ch.kind === "edit") {
+      const what = (Array.isArray(ch.what) ? ch.what : []).map(x => String(x).slice(0, 120)).slice(0, 6);
+      if (!what.length) continue;
+      rows.push({ loc: it.loc, name: it.name, what: "Changed: " + what.join("; "), now, it, n });
+    }
+  }
+  return { rows, dropped };
+}
+function summaryBody({ master, techName, rows, appUrl, banner }) {
+  const stock = (master.admins || {}).stock || {}, items = stock.items || {};
+  const locs = [...new Set(rows.map(r => r.loc))];
+  const where = locs.map(l => locName(master, l)).join(", ");
+  /* What now needs buying in the places they touched. */
+  const need = Object.values(items).filter(it => it && it.name && locs.includes(it.loc)).map(it => {
+    const n = count(it); return { it, n, level: n <= 0 ? "out" : (n <= warnAt(it) ? "low" : null) };
+  }).filter(x => x.level).sort((a, b) => (a.level === "out" ? 0 : 1) - (b.level === "out" ? 0 : 1) || String(a.it.name).localeCompare(String(b.it.name)));
+  const subject = `FixMi inventory update — ${techName}: ${rows.length} change${rows.length === 1 ? "" : "s"} (${where})`;
+  const block = l => {
+    const rs = rows.filter(r => r.loc === l);
+    return `<tr><td colspan="3" style="padding:14px 0 4px;font-size:12px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;color:#6b7280">${esc(locName(master, l))}</td></tr>` +
+      rs.map(r => `<tr><td style="padding:7px 10px 7px 0;border-bottom:1px solid #eef0f3;font-size:14px;font-weight:600;color:#111827;vertical-align:top">${esc(r.name)}</td>
+        <td style="padding:7px 10px 7px 0;border-bottom:1px solid #eef0f3;font-size:13px;color:#374151;vertical-align:top">${esc(r.what)}</td>
+        <td style="padding:7px 0;border-bottom:1px solid #eef0f3;font-size:13px;color:#111827;text-align:right;white-space:nowrap;vertical-align:top">${esc(r.now)}</td></tr>`).join("");
+  };
+  const needHtml = need.length ? `<tr><td style="padding:6px 24px 4px"><div style="font-size:14px;font-weight:800;color:#111827;margin-top:8px">Needs buying there now</div>
+      ${need.map(x => `<div style="font-size:13px;color:#374151;margin-top:5px"><b style="color:${x.level === "out" ? "#991b1b" : "#9a3412"}">${x.level === "out" ? "OUT" : "LOW"}</b> &nbsp;${esc(x.it.name)} — ${esc(locName(master, x.it.loc))} · ${x.n <= 0 ? "none left" : esc(x.n + " left")}${priceText(x.it) ? " · " + esc(priceText(x.it)) : ""}</div>`).join("")}</td></tr>` : "";
+  const html = `<!doctype html><html><body style="margin:0;background:#f3f4f6;font-family:-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f3f4f6;padding:24px 0"><tr><td align="center">
+<table role="presentation" width="560" cellpadding="0" cellspacing="0" style="max-width:560px;width:100%;background:#fff;border-radius:12px;overflow:hidden;border:1px solid #e5e7eb">
+  <tr><td style="background:#1d76bb;padding:14px 24px;color:#fff;font-size:13px;font-weight:700;letter-spacing:.06em;text-transform:uppercase">FixMi &nbsp;·&nbsp; Inventory update</td></tr>
+  ${banner ? `<tr><td style="background:#fffbeb;border-bottom:1px solid #fde68a;padding:11px 24px;font-size:12.5px;color:#92400e">${banner}</td></tr>` : ""}
+  <tr><td style="padding:20px 24px 0"><div style="font-size:18px;font-weight:800;color:#111827">${esc(techName)} updated ${esc(where)}</div>
+    <div style="font-size:13px;color:#6b7280;margin-top:4px">${rows.length} change${rows.length === 1 ? "" : "s"}. The right-hand column is the count now.</div></td></tr>
+  <tr><td style="padding:0 24px 8px"><table role="presentation" width="100%" cellpadding="0" cellspacing="0">${locs.map(block).join("")}</table></td></tr>
+  ${needHtml}
+  <tr><td style="padding:14px 24px 22px"><a href="${esc(appUrl)}" style="display:inline-block;background:#1d76bb;color:#fff;text-decoration:none;font-weight:700;font-size:14px;padding:10px 16px;border-radius:9px">Open inventory in FixMi</a></td></tr>
+  <tr><td style="background:#f9fafb;border-top:1px solid #e5e7eb;padding:14px 24px;font-size:12px;color:#9ca3af">Dossani Paradise · Repair &amp; Maintenance · switch these off under Inventory → Storerooms &amp; alerts</td></tr>
+</table></td></tr></table></body></html>`;
+  const text = [`${techName} updated ${where}`, "",
+    ...locs.flatMap(l => [locName(master, l).toUpperCase(), ...rows.filter(r => r.loc === l).map(r => `  ${r.name} — ${r.what} — now ${r.now}`), ""]),
+    ...(need.length ? ["NEEDS BUYING THERE NOW", ...need.map(x => `  ${x.level === "out" ? "OUT" : "LOW"} ${x.it.name} — ${locName(master, x.it.loc)} — ${x.n <= 0 ? "none left" : x.n + " left"}`), ""] : []),
+    appUrl].join("\n");
+  return { subject, html, text };
+}
+
 async function sendBatch(cfg, messages) {
   if (cfg.dryRun) return { ok: true, sent: messages.length, failed: [], dryRun: true };
   const pm = await fetch("https://api.postmarkapp.com/email/batch", {
@@ -211,6 +283,30 @@ module.exports = async (req, res) => {
       const built = body({ master, rows, ctx: { actorName: b.actorName || "" }, appUrl: cfg.appUrl, test: true, person: to });
       const s = await sendBatch(cfg, [{ From: cfg.from, To: to, Subject: built.subject, HtmlBody: built.html, TextBody: built.text, MessageStream: cfg.stream, Tag: "stock-test", TrackOpens: false, TrackLinks: "None" }]);
       return res.status(200).json({ ok: s.ok, sent: s.sent, to: [to], failed: s.failed, testMode: prefs.testMode });
+    }
+
+    /* ---- a technician's update summary ---- */
+    if (b.summary) {
+      if (settings.summary === false) return res.status(200).json({ sent: 0, reason: "summaries are switched off under Inventory → Storerooms & alerts" });
+      if (!prefs.on) return res.status(200).json({ sent: 0, reason: "email is switched off in Settings → Email" });
+      const tech = (master.repairTechnicians || {})[String(b.techId || "")];
+      if (!tech) return res.status(400).json({ error: "unknown technician" });
+      const { rows, dropped } = summaryRows(master, (Array.isArray(b.changes) ? b.changes : []).slice(0, 100));
+      if (!rows.length) return res.status(200).json({ sent: 0, reason: "no changes that could be confirmed", dropped });
+      const list = Array.isArray(settings.to) && settings.to.length ? settings.to.map(lc).filter(isEmail) : overwatch(master).map(p => p.email);
+      if (!list.length) return res.status(200).json({ sent: 0, reason: "nobody to send to — add an address under Inventory → Storerooms & alerts" });
+      const techName = tech.name || "A technician";
+      let messages;
+      if (prefs.testMode) {
+        if (!prefs.testTo.length) return res.status(200).json({ sent: 0, reason: "test mode is on but no test addresses are set" });
+        const built = summaryBody({ master, techName, rows, appUrl: cfg.appUrl, banner: `<b>Test mode.</b> Live, this would have gone to ${esc(list.join(", "))}.` });
+        messages = prefs.testTo.map(to => ({ From: cfg.from, To: to, Subject: built.subject + "  (test mode)", HtmlBody: built.html, TextBody: built.text, MessageStream: cfg.stream, Tag: "stock-summary", TrackOpens: false, TrackLinks: "None" }));
+      } else {
+        const built = summaryBody({ master, techName, rows, appUrl: cfg.appUrl });
+        messages = list.map(to => ({ From: cfg.from, To: to, Subject: built.subject, HtmlBody: built.html, TextBody: built.text, MessageStream: cfg.stream, Tag: "stock-summary", TrackOpens: false, TrackLinks: "None" }));
+      }
+      const s = await sendBatch(cfg, messages);
+      return res.status(200).json({ ok: s.ok, sent: s.sent, failed: s.failed, to: prefs.testMode ? prefs.testTo : list, testMode: prefs.testMode, changes: rows.length, dropped });
     }
 
     /* ---- the real thing ---- */
