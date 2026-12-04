@@ -10,6 +10,6 @@
   },
   "crons": [
     { "path": "/api/weekly", "schedule": "0 10 * * *" },
-    { "path": "/api/completion", "schedule": "0 2 * * 1" }
+    { "path": "/api/completion", "schedule": "0 10 * * 1" }
   ]
 }
