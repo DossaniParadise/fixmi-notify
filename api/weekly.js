@@ -1,85 +1,121 @@
 /**
- * The weekly clock.
+ * The weekly clock — reminders every morning, the weekly summaries on the day
+ * and at the time chosen in FixMi → Settings → Email.
  *
- * Vercel runs this once a day, at 10:00 UTC — 5am Central while the clocks are
- * forward, 4am once they go back. On the free plan it fires some time within
- * that hour. Hobby plans only allow one firing a day, so
- * the hour lives in vercel.json; the DAY lives in Settings → Email, which means
- * it can be changed without redeploying anything.
+ * Vercel calls this every 15 minutes (vercel.json). The project is on Vercel
+ * Pro, where scheduled calls arrive on the minute. Each call reads the day and
+ * time from the saved settings, in Central time (so daylight saving is taken
+ * care of here, not in the schedule), and does only what has come due:
  *
- * It does nothing at all unless the weekly summaries are switched on AND today
- * is the chosen day in Central time. When it has finished sending, it posts one
- * receipt to whoever is listed in Settings saying exactly what went out.
+ *   • reminders — once a day, at the first call after 4:00am Central;
+ *   • the Monday-page roundup — once, on the day after summary day, at the
+ *     summary time;
+ *   • the summaries — once, on summary day, at the first call at or after the
+ *     chosen time. A call that is missed (Vercel hiccup, deploy in progress) is
+ *     made up by the next one, 15 minutes later, the same day.
  *
- * It also records the date it last ran, so a retry, a second cron region or a
- * manual poke can't send everybody two copies.
+ * "Once" is enforced twice over: the day each thing last went out is kept in
+ * admins/cronState/weekly (a node FixMi's Settings never rewrites, so a Save
+ * there can't undo it), and before sending it takes a lock and reads the master
+ * back to check the lock is its own — two calls landing together send one set.
+ *
+ * Every call leaves a short note in admins/cronRuns/weekly, which FixMi's
+ * Settings shows, so a scheduler that has stopped is visible instead of silent.
  */
 
 const DEFAULTS = { masterUrl: "https://alignment-api-khaki.vercel.app/api/dpm-alignment" };
 const DAYS = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
+const REMINDER_MIN = 4 * 60;          // reminders: first call after 4:00am Central
 
 function centralNow() {
   const f = new Intl.DateTimeFormat("en-CA", {
     timeZone: "America/Chicago", weekday: "long", year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", hourCycle: "h23",
   }).formatToParts(new Date());
   const get = t => (f.find(p => p.type === t) || {}).value || "";
-  return { ymd: `${get("year")}-${get("month")}-${get("day")}`, day: String(get("weekday")).toLowerCase() };
+  return { ymd: `${get("year")}-${get("month")}-${get("day")}`, day: String(get("weekday")).toLowerCase(),
+    min: (Number(get("hour")) % 24) * 60 + Number(get("minute")), hm: `${get("hour")}:${get("minute")}` };
 }
-
-
-/* Every run leaves a note in the master — when, how it was started, and what
-   it did or why it did nothing — so FixMi's Settings can show whether the
-   scheduler is actually reaching this. A silent scheduler is how this went
-   unnoticed for weeks. */
-async function noteRun(masterUrl, writePass, name, rec) {
-  if (!writePass) return;
-  try {
-    await fetch(masterUrl, { method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ password: writePass, updates: { [`admins/cronRuns/${name}`]: { at: Date.now(), ...rec } } }) });
-  } catch (e) { console.error(`[fixmi-${name}] could not record the run`, e && e.message); }
+/* "07:30" → 450. Anything unreadable falls back to 4:00am, the old fixed time. */
+function minutesOf(t, dflt) {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(String(t || "").trim());
+  if (!m) return dflt;
+  const h = Number(m[1]), mi = Number(m[2]);
+  return (h >= 0 && h < 24 && mi >= 0 && mi < 60) ? h * 60 + mi : dflt;
+}
+function fmtTime(min) {
+  const h = Math.floor(min / 60), m = min % 60;
+  return `${((h + 11) % 12) + 1}:${String(m).padStart(2, "0")}${h < 12 ? "am" : "pm"}`;
+}
+/* Past the CDN, every time: these reads decide whether to send. */
+async function readFresh(url) {
+  const opts = { headers: { accept: "application/json", "cache-control": "no-cache" }, cache: "no-store" };
+  const r = await fetch(url + (url.includes("?") ? "&" : "?") + "_fresh=" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6), opts).catch(() => null);
+  if (!r || !r.ok) throw new Error(`could not read the master (HTTP ${r ? r.status : "no answer"})`);
+  return r.json();
+}
+async function write(masterUrl, writePass, updates) {
+  if (!writePass) return false;
+  const r = await fetch(masterUrl, { method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ password: writePass, updates }) }).catch(() => null);
+  return !!(r && r.ok);
+}
+/* Take the lock for one job on one day, and make sure it is really ours. Read
+   the master fresh first: a lock less than 10 minutes old, or the job already
+   marked done today, means someone else has it. Then write a random token and
+   read it back — only the call whose token is there goes on. */
+async function claim(masterUrl, writePass, job, ymd, doneKey) {
+  if (!writePass) return true;                    // no way to lock; the sent-day check still stands
+  const fresh = await readFresh(masterUrl).catch(() => null);
+  const st = fresh ? (((fresh.admins || {}).cronState || {}).weekly || {}) : {};
+  if (doneKey && st[doneKey] === ymd) return false;
+  const held = (st.locks || {})[job];
+  if (held && held.ymd === ymd && Date.now() - (Number(held.at) || 0) < 10 * 60000) return false;
+  const token = Math.random().toString(36).slice(2) + Date.now().toString(36);
+  await write(masterUrl, writePass, { [`admins/cronState/weekly/locks/${job}`]: { token, ymd, at: Date.now() } });
+  const back = await readFresh(masterUrl).catch(() => null);
+  const got = back && (((((back.admins || {}).cronState || {}).weekly || {}).locks || {})[job] || {});
+  return !back || got.token === token;            // could not read back: go ahead rather than never send
 }
 
 module.exports = async (req, res) => {
+  const masterUrl = process.env.FIXMI_MASTER_URL || DEFAULTS.masterUrl;
+  const writePass = process.env.FIXMI_WRITE_PASSWORD || "";
+  let prevNote = null;
+  /* One short note per call. A call that only "checked, nothing due" is noted
+     at most once an hour, so this is not four writes an hour for nothing. */
+  const note = async (rec) => {
+    const same = prevNote && prevNote.result === "skipped" && rec.result === "skipped"
+      && prevNote.reason === rec.reason && Date.now() - (Number(prevNote.at) || 0) < 55 * 60000;
+    if (same) return;
+    await write(masterUrl, writePass, { "admins/cronRuns/weekly": { at: Date.now(), ...rec } }).catch(() => {});
+  };
   try {
-    // Vercel's scheduler sends CRON_SECRET; a person poking it by hand uses ?key=.
+    /* Who may call. Vercel's scheduler sends CRON_SECRET when the project has
+       one; this project does not, and Vercel marks its own calls with the user
+       agent "vercel-cron/1.0", so that is accepted instead. A person calling it
+       by hand uses ?key=. Whoever calls, nothing goes out twice. */
     const secret = process.env.FIXMI_SHARED_SECRET || "";
     const cronSecret = process.env.CRON_SECRET || "";
     const auth = String(req.headers.authorization || "");
-    const key = String((req.query || {}).key || "");
-    /* Vercel's scheduler only sends CRON_SECRET if the project HAS one. When it
-       is not set, every scheduled call used to be turned away here with a 401
-       before it did anything — which is why nothing scheduled ever went out.
-       Vercel marks its own calls with the user agent "vercel-cron/1.0", so
-       without CRON_SECRET that is accepted instead. Harmless if spoofed: the
-       run still only sends on the chosen day, and never twice on one day. */
     const ua = String(req.headers["user-agent"] || "");
+    const key = String((req.query || {}).key || "");
     const fromCron = cronSecret ? auth === `Bearer ${cronSecret}` : /^vercel-cron\//i.test(ua);
-    const via = fromCron ? (cronSecret ? "scheduler (CRON_SECRET)" : "scheduler") : "by hand";
     if (!fromCron && (!secret || key !== secret)) return res.status(401).json({ error: "bad or missing ?key=" });
-
-    const masterUrl = process.env.FIXMI_MASTER_URL || DEFAULTS.masterUrl;
-    const writePass = process.env.FIXMI_WRITE_PASSWORD || "";
+    const via = fromCron ? "scheduler" : "by hand";
     const force = String((req.query || {}).force || "") === "1";
-    /* Answer, and note the run. Every way out below goes through here. */
-    const finish = async (code, body, now) => {
-      await noteRun(masterUrl, writePass, "weekly", { via, ymd: now ? now.ymd : "", day: now ? now.day : "",
-        result: body.error ? "error" : (body.ran ? "ran" : "skipped"),
-        reason: String(body.error || body.reason || "").slice(0, 300), sent: Number(body.sent) || 0,
-        reminders: body.reminders ? Number(body.reminders.sent) || 0 : 0, roundup: body.roundup ? Number(body.roundup.sent) || 0 : 0 });
-      return res.status(code).json(body);
-    };
 
-    /* Same CDN bypass the rest of the pipeline uses: this read decides who gets
-       what, and a copy a minute old can miss a ticket raised overnight. */
-    const readMaster = require("./notify.js").readMaster;
-    const r = readMaster ? await readMaster(masterUrl)
-      : await fetch(masterUrl, { headers: { accept: "application/json" } });
-    if (!r.ok) return finish(502, { error: `could not read the master (HTTP ${r.status})` });
-    const master = await r.json();
-
-    const prefs = ((master.admins || {}).notifyPrefs || {});
+    const master = await readFresh(masterUrl);
+    const admins = master.admins || {};
+    prevNote = (admins.cronRuns || {}).weekly || null;
+    const prefs = admins.notifyPrefs || {};
     const wk = prefs.weekly || {};
+    const state = (admins.cronState || {}).weekly || {};
     const now = centralNow();
+    const want = DAYS.includes(String(wk.day || "").toLowerCase()) ? String(wk.day).toLowerCase() : "monday";
+    const at = minutesOf(wk.time, 4 * 60);
+    const base = { via, ymd: now.ymd, day: now.day, time: now.hm };
+
     const notify = require("./notify.js");
     const callNotify = async (body) => {
       let out = null;
@@ -87,61 +123,63 @@ module.exports = async (req, res) => {
         { status() { return this; }, setHeader() {}, json(o) { out = o; return this; }, end() { return this; } });
       return out;
     };
+    const did = [];
 
-    /* ---- reminders --------------------------------------------------------
-       These run EVERY day, not on the weekly day: a rule that says "seven days
-       after it opens" means seven days, not "the following Monday". Each one
-       is stamped onto its ticket so it doesn't go again tomorrow. */
+    /* ---- reminders: every day, once, after 4am --------------------------- */
     let reminders = null;
-    try {
-      // The sender stamps the tickets itself, so a reminder sent by hand from
-      // Settings and one sent here behave identically.
-      reminders = await callNotify({ event: "reminders", _master: master });
-      if (reminders) {
-        console.log("[fixmi-weekly] reminders", JSON.stringify({ due: (reminders.due || []).length, sent: reminders.sent, stamped: reminders.stamped }));
-        if (reminders.stampError) console.error("[fixmi-weekly] reminders sent but not stamped:", reminders.stampError);
-      }
-    } catch (e) { console.error("[fixmi-weekly] reminder pass failed", e && e.message); }
-
-    /* ---- what came back from yesterday's Monday page ----------------------
-       Answers land on the tickets silently all day; this is the one email that
-       reports them. It goes out the morning AFTER the summaries, because the
-       plan allows a single cron firing a day and that one is at 5am. Runs
-       before the day's own checks and never blocks them. */
-    let roundup = null;
-    try {
-      const want = DAYS.includes(String(wk.day || "").toLowerCase()) ? String(wk.day).toLowerCase() : "monday";
-      const dayAfter = DAYS[(DAYS.indexOf(want) + 1) % 7];
-      if (wk.on && now.day === dayAfter && wk.lastRoundupYmd !== now.ymd) {
-        roundup = await callNotify({ event: "mondayRoundup", _master: master,
-          since: Date.now() - 30 * 3600000 });
-        if (roundup && writePass) {
-          await fetch(masterUrl, {
-            method: "POST", headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ password: writePass, updates: {
-              "admins/notifyPrefs/weekly": { ...wk, lastRoundupYmd: now.ymd } } }),
-          }).catch(() => {});
+    if (now.min >= REMINDER_MIN && state.remindersYmd !== now.ymd) {
+      try {
+        if (await claim(masterUrl, writePass, "reminders", now.ymd, "remindersYmd")) {
+          reminders = await callNotify({ event: "reminders", _master: master });
+          await write(masterUrl, writePass, { "admins/cronState/weekly/remindersYmd": now.ymd });
+          did.push(`reminders: ${(reminders && reminders.sent) || 0} sent`);
+          console.log("[fixmi-weekly] reminders", JSON.stringify({ due: ((reminders || {}).due || []).length, sent: (reminders || {}).sent }));
         }
-        console.log("[fixmi-weekly] Monday roundup", JSON.stringify({ sent: (roundup || {}).sent, answers: (roundup || {}).answers }));
-      }
-    } catch (e) { console.error("[fixmi-weekly] roundup failed", e && e.message); }
-
-    const withReminders = (o) => ({ ...o, reminders: reminders ? { due: (reminders.due || []).length, sent: reminders.sent || 0, stamped: reminders.stamped || 0 } : null,
-      ...(roundup ? { roundup: { sent: roundup.sent || 0, answers: roundup.answers || 0 } } : {}) });
-    if (!force) {
-      if (!wk.on) return finish(200, withReminders({ skipped: true, reason: "weekly summaries are switched off in Settings → Email" }), now);
-      const want = DAYS.includes(String(wk.day || "").toLowerCase()) ? String(wk.day).toLowerCase() : "monday";
-      if (now.day !== want) return finish(200, withReminders({ skipped: true, reason: `today is ${now.day}, summaries go out on ${want}` }), now);
-      if (wk.lastSentYmd === now.ymd) return finish(200, withReminders({ skipped: true, reason: `already sent today (${now.ymd})` }), now);
+      } catch (e) { console.error("[fixmi-weekly] reminder pass failed", e && e.message); did.push("reminders failed: " + ((e && e.message) || e)); }
     }
+
+    /* ---- the roundup of yesterday's Monday-page answers ------------------ */
+    let roundup = null;
+    const dayAfter = DAYS[(DAYS.indexOf(want) + 1) % 7];
+    if (wk.on && now.day === dayAfter && now.min >= at && state.roundupYmd !== now.ymd && wk.lastRoundupYmd !== now.ymd) {
+      try {
+        if (await claim(masterUrl, writePass, "roundup", now.ymd, "roundupYmd")) {
+          roundup = await callNotify({ event: "mondayRoundup", _master: master, since: Date.now() - 30 * 3600000 });
+          await write(masterUrl, writePass, { "admins/cronState/weekly/roundupYmd": now.ymd });
+          did.push(`roundup: ${(roundup && roundup.sent) || 0} sent`);
+        }
+      } catch (e) { console.error("[fixmi-weekly] roundup failed", e && e.message); }
+    }
+
+    /* ---- the weekly summaries -------------------------------------------- */
+    const sentToday = state.summaryYmd === now.ymd || wk.lastSentYmd === now.ymd;
+    let why = null;
+    if (!force) {
+      if (!wk.on) why = "weekly summaries are switched off in Settings → Email";
+      else if (now.day !== want) why = `summaries go out on ${want[0].toUpperCase() + want.slice(1)} at ${fmtTime(at)}; today is ${now.day}`;
+      else if (now.min < at) why = `summaries go out today at ${fmtTime(at)}`;
+      else if (sentToday) why = `this week's summaries already went out today`;
+    }
+    if (why) {
+      const body = { skipped: true, reason: why, did };
+      await note({ ...base, result: did.length ? "ran" : "skipped", reason: [why, ...did].join("; ") });
+      return res.status(200).json(body);
+    }
+    if (!force && !(await claim(masterUrl, writePass, "summary", now.ymd, "summaryYmd"))) {
+      await note({ ...base, result: "skipped", reason: "another call is sending this week's summaries right now" });
+      return res.status(200).json({ skipped: true, reason: "another call is already sending" });
+    }
+    // Record the day BEFORE sending: a half-sent run is far better than a doubled one.
+    if (!force) await write(masterUrl, writePass, { "admins/cronState/weekly/summaryYmd": now.ymd });
 
     const kinds = Array.isArray(wk.kinds) && wk.kinds.length ? wk.kinds : ["gm", "dm", "do", "vp"];
     const out = await callNotify({ event: "summary", mode: "run", kinds, _master: master });
 
-    /* ---- the receipt ------------------------------------------------------
-       Last, because it reports on everything above it. A failure here must not
-       look like a failure of the send itself, so it is caught and recorded
-       rather than thrown. */
+    /* Nothing at all went out (Postmark down, say): give the day back, so the
+       next call, 15 minutes on, tries again. */
+    if (!force && out && !(Number(out.sent) > 0) && Array.isArray(out.failed) && out.failed.length)
+      await write(masterUrl, writePass, { "admins/cronState/weekly/summaryYmd": null });
+
     let receipt = null;
     try {
       receipt = await callNotify({
@@ -151,26 +189,22 @@ module.exports = async (req, res) => {
         testMode: !!(out && out.testMode),
         when: `${now.day[0].toUpperCase()}${now.day.slice(1)} ${now.ymd}`,
       });
-      if (receipt) console.log("[fixmi-weekly] receipt", JSON.stringify({ sent: receipt.sent, to: receipt.to, reason: receipt.reason }));
     } catch (e) { console.error("[fixmi-weekly] the send worked, the receipt did not", e && e.message); }
 
-    // Remember the day, so nothing goes out twice.
-    if (writePass && !force) {
-      try {
-        await fetch(masterUrl, {
-          method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ password: writePass, updates: { "admins/notifyPrefs/weekly": { ...wk, lastSentYmd: now.ymd, lastSentAt: Date.now() } } }),
-        });
-      } catch (e) { console.error("[fixmi-weekly] could not record the send date", e && e.message); }
-    }
+    // Shown in Settings as "Last sent". Written field by field so it cannot
+    // overwrite anything else in the settings record.
+    if (!force) await write(masterUrl, writePass, {
+      "admins/notifyPrefs/weekly/lastSentYmd": now.ymd, "admins/notifyPrefs/weekly/lastSentAt": Date.now() });
 
-    console.log("[fixmi-weekly]", now.ymd, JSON.stringify(out));
-    return finish(200, withReminders({ ran: true, on: now.ymd, kinds, ...(out || {}),
-      receipt: receipt ? { sent: receipt.sent || 0, to: receipt.to || [], reason: receipt.reason } : null }), now);
+    console.log("[fixmi-weekly]", now.ymd, now.hm, JSON.stringify(out));
+    await note({ ...base, result: "ran", sent: Number(out && out.sent) || 0,
+      reason: [(out && out.reason) || `weekly summaries sent`, ...did].join("; ").slice(0, 300) });
+    return res.status(200).json({ ran: true, on: now.ymd, at: now.hm, kinds, did, ...(out || {}),
+      receipt: receipt ? { sent: receipt.sent || 0, to: receipt.to || [], reason: receipt.reason } : null });
   } catch (e) {
     console.error("[fixmi-weekly] crashed", e);
-    await noteRun(process.env.FIXMI_MASTER_URL || DEFAULTS.masterUrl, process.env.FIXMI_WRITE_PASSWORD || "", "weekly",
-      { result: "error", reason: String((e && e.message) || e).slice(0, 300) });
+    await note({ result: "error", reason: String((e && e.message) || e).slice(0, 300) }).catch(() => {});
     return res.status(500).json({ error: String((e && e.message) || e) });
   }
 };
+module.exports._t = { centralNow, minutesOf, fmtTime };
