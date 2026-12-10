@@ -8,6 +8,8 @@
  *       A technician's visit to Inventory: one email listing what they
  *       restocked, recounted, added, edited or removed, to the addresses typed
  *       in FixMi (or Overwatch). Each change is checked against the master.
+ *   Every alert says where else the same item is on hand (see groupIndex),
+ *   so nobody buys what is already on a storeroom shelf.
  *   { secret, test:true, to:"you@…" }   one sample email to a known address
  *   { secret, ping:true }               what this function can see (no email)
  *
@@ -86,6 +88,35 @@ function locName(master, loc) {
   return ((((master.admins || {}).stock || {}).locs || {})[loc] || {}).name || "Storeroom";
 }
 
+/* ---- the same item in more than one place ----
+   Mirrors stockGroupIndex() in FixMi: a shared link key (sku) makes two items
+   the same; with no key, names that match once capitals, spaces and
+   punctuation are ignored do; "solo_<id>" keeps an item on its own. */
+const norm = s => String(s || "").toLowerCase().replace(/[^a-z0-9]+/g, "");
+const solo = s => String(s || "").startsWith("solo_");
+function groupIndex(items) {
+  const list = Object.entries(items || {}).filter(([, it]) => it && it.name && !it.gone).map(([id, it]) => ({ ...it, id }));
+  const nameSku = {};
+  list.forEach(it => { if (it.sku && !solo(it.sku)) { const n = norm(it.name); if (n && !nameSku[n]) nameSku[n] = it.sku; } });
+  const keyOf = {}, byKey = {};
+  list.forEach(it => {
+    const n = norm(it.name);
+    const k = it.sku ? (solo(it.sku) ? "x:" + it.id : "s:" + it.sku) : (nameSku[n] ? "s:" + nameSku[n] : (n ? "n:" + n : "x:" + it.id));
+    keyOf[it.id] = k; (byKey[k] = byKey[k] || []).push(it);
+  });
+  return { keyOf, byKey };
+}
+/* The same item elsewhere, with some on hand: storerooms always; a van only
+   when it belongs to someone this email is going to. */
+function alsoFor(master, gi, id, it, vanOk) {
+  return (gi.byKey[gi.keyOf[id]] || [])
+    .filter(o => o.id !== id && o.loc !== it.loc && count(o) > 0 && (!String(o.loc || "").startsWith(VAN) || vanOk.has(o.loc)))
+    .map(o => ({ where: locName(master, o.loc), n: count(o) }))
+    .sort((a, b) => b.n - a.n);
+}
+const alsoText = also => also.map(a => `${a.n} in ${a.where}`).join(", ");
+const alsoTotal = also => also.reduce((s, a) => s + a.n, 0);
+
 function prefsFrom(master) {
   const raw = (master.admins || {}).notifyPrefs || {};
   return {
@@ -112,10 +143,16 @@ function knownAddresses(master, prefs) {
 /* ---- the email ---- */
 function body({ master, rows, ctx, appUrl, test, person }) {
   const out = rows.filter(r => r.level === "out").length, low = rows.length - out;
+  const covered = rows.filter(r => r.also && r.also.length).length;
   const subject = test ? "FixMi stock alert — test"
     : rows.length === 1
-      ? `FixMi stock: ${rows[0].it.name} ${rows[0].level === "out" ? "is OUT" : "is running low"} — ${rows[0].where}`
-      : `FixMi stock: ${[out ? `${out} out` : "", low ? `${low} running low` : ""].filter(Boolean).join(", ")}`;
+      ? `FixMi stock: ${rows[0].it.name} ${rows[0].level === "out" ? "is OUT" : "is running low"} — ${rows[0].where}${covered ? ` (${alsoTotal(rows[0].also)} more in ${rows[0].also.length === 1 ? rows[0].also[0].where : "other places"})` : ""}`
+      : `FixMi stock: ${[out ? `${out} out` : "", low ? `${low} running low` : ""].filter(Boolean).join(", ")}${covered ? ` — ${covered === rows.length ? "all" : covered} on hand elsewhere` : ""}`;
+  const moreLine = r => {
+    if (!r.also || !r.also.length) return "";
+    const tot = alsoTotal(r.also);
+    return `<div style="font-size:13px;color:#047857;margin-top:4px"><b>${tot > warnAt(r.it) ? "No need to buy" : "More on hand"}</b> — ${esc(alsoText(r.also))}.</div>`;
+  };
   const line = r => {
     const it = r.it, chip = r.level === "out"
       ? `<span style="background:#fee2e2;color:#991b1b;border:1px solid #fca5a5;border-radius:99px;padding:2px 8px;font-size:11px;font-weight:700">OUT</span>`
@@ -127,6 +164,7 @@ function body({ master, rows, ctx, appUrl, test, person }) {
       <td style="padding:12px 0 12px 12px;border-bottom:1px solid #eef0f3;vertical-align:top">
         <div style="font-size:15px;font-weight:700;color:#111827">${esc(it.name || "Item")} &nbsp;${chip}</div>
         <div style="font-size:13px;color:#374151;margin-top:3px"><b>${esc(r.where)}</b> · ${r.n <= 0 ? "none left" : `${r.n} left (${esc(qtyText(it, r.n))})`}</div>
+        ${moreLine(r)}
         <div style="font-size:12px;color:#6b7280;margin-top:2px">${esc(facts)}</div></td></tr>`;
   };
   const used = ctx.shortId ? `Last used on <b>${esc(ctx.shortId)}</b>${ctx.actorName ? ` by ${esc(ctx.actorName)}` : ""}.`
@@ -138,7 +176,7 @@ function body({ master, rows, ctx, appUrl, test, person }) {
   ${test ? `<tr><td style="background:#fffbeb;border-bottom:1px solid #fde68a;padding:11px 24px;font-size:12.5px;color:#92400e"><b>Test.</b> This is what a stock alert looks like${person ? ` — sent to ${esc(person)} only` : ""}. Nothing is actually low because of this email.</td></tr>` : ""}
   ${ctx.testBanner ? `<tr><td style="background:#fffbeb;border-bottom:1px solid #fde68a;padding:11px 24px;font-size:12.5px;color:#92400e"><b>Test mode.</b> Live, this would have gone to ${esc(ctx.testBanner)}.</td></tr>` : ""}
   <tr><td style="padding:20px 24px 4px">
-    <div style="font-size:18px;font-weight:800;color:#111827">${rows.length === 1 ? (rows[0].level === "out" ? "Out of stock" : "Running low") : "Stock to buy"}</div>
+    <div style="font-size:18px;font-weight:800;color:#111827">${rows.length === 1 ? (rows[0].level === "out" ? "Out of stock" : "Running low") + (covered ? " here — more elsewhere" : "") : (covered === rows.length ? "Running low — more on hand elsewhere" : "Stock to buy")}</div>
     ${used ? `<div style="font-size:13px;color:#6b7280;margin-top:4px">${used}</div>` : ""}
   </td></tr>
   <tr><td style="padding:4px 24px 8px"><table role="presentation" width="100%" cellpadding="0" cellspacing="0">${rows.map(line).join("")}</table></td></tr>
@@ -148,7 +186,7 @@ function body({ master, rows, ctx, appUrl, test, person }) {
 </table></td></tr></table></body></html>`;
   const text = [
     test ? "TEST — this is what a stock alert looks like." : "",
-    rows.map(r => `${r.level === "out" ? "OUT " : "LOW "} ${r.it.name} — ${r.where} — ${r.n <= 0 ? "none left" : r.n + " left (" + qtyText(r.it, r.n) + ")"}${priceText(r.it) ? " — " + priceText(r.it) : ""}`).join("\n"),
+    rows.map(r => `${r.level === "out" ? "OUT " : "LOW "} ${r.it.name} — ${r.where} — ${r.n <= 0 ? "none left" : r.n + " left (" + qtyText(r.it, r.n) + ")"}${priceText(r.it) ? " — " + priceText(r.it) : ""}${r.also && r.also.length ? "\n      " + (alsoTotal(r.also) > warnAt(r.it) ? "No need to buy" : "More on hand") + ": " + alsoText(r.also) : ""}`).join("\n"),
     "", used.replace(/<[^>]+>/g, ""), "", appUrl,
   ].filter(s => s !== null).join("\n");
   return { subject, html, text };
@@ -177,6 +215,15 @@ function summaryRows(master, changes) {
         : ch.kind === "new" ? `Added to the list, starting at ${d}`
         : `Count corrected ${d > 0 ? "+" : ""}${d}`;
       rows.push({ loc: it.loc, name: it.name, what: what + (m.n ? ` — “${String(m.n).slice(0, 140)}”` : ""), now, it, n });
+    } else if (ch.kind === "move") {
+      /* Both halves have to be there: out of one place, into the other. */
+      const fid = String(ch.from || ""), src = /^[A-Za-z0-9_-]{1,64}$/.test(fid) ? items[fid] : null;
+      const m = (it.moves || {})[String(ch.mid || "")], fm = src && (src.moves || {})[String(ch.mid || "")];
+      if (!m || !fm || !(Number(m.d) > 0) || !(Number(fm.d) < 0)) { dropped.push({ id, why: "move not found" }); continue; }
+      const q = Number(m.d), note = m.n ? ` — “${String(m.n).slice(0, 140)}”` : "";
+      rows.push({ loc: it.loc, name: it.name, what: `Moved in +${q} from ${locName(master, src.loc)}${ch.created ? " (new here)" : ""}${note}`, now, it, n });
+      const sn = count(src);
+      rows.push({ loc: src.loc, name: src.name, what: `Moved out −${q} to ${locName(master, it.loc)}${note}`, now: `${Math.max(0, sn)}${pack(src) > 1 && sn >= pack(src) ? ` (${qtyText(src, sn)})` : ""}`, it: src, n: sn });
     } else if (ch.kind === "edit") {
       const what = (Array.isArray(ch.what) ? ch.what : []).map(x => String(x).slice(0, 120)).slice(0, 6);
       if (!what.length) continue;
@@ -189,10 +236,14 @@ function summaryBody({ master, techName, rows, appUrl, banner }) {
   const stock = (master.admins || {}).stock || {}, items = stock.items || {};
   const locs = [...new Set(rows.map(r => r.loc))];
   const where = locs.map(l => locName(master, l)).join(", ");
-  /* What now needs buying in the places they touched. */
-  const need = Object.values(items).filter(it => it && it.name && locs.includes(it.loc)).map(it => {
-    const n = count(it); return { it, n, level: n <= 0 ? "out" : (n <= warnAt(it) ? "low" : null) };
+  /* What is low or out in the places they touched — split into what has to be
+     bought and what can come from another place. The summary goes to
+     Overwatch, so every van counts. */
+  const gi = groupIndex(items), allVans = new Set(Object.values(items).map(it => it && it.loc).filter(l => String(l || "").startsWith(VAN)));
+  const low = Object.entries(items).filter(([, it]) => it && it.name && locs.includes(it.loc)).map(([id, it]) => {
+    const n = count(it); return { it, n, level: n <= 0 ? "out" : (n <= warnAt(it) ? "low" : null), also: alsoFor(master, gi, id, it, allVans) };
   }).filter(x => x.level).sort((a, b) => (a.level === "out" ? 0 : 1) - (b.level === "out" ? 0 : 1) || String(a.it.name).localeCompare(String(b.it.name)));
+  const need = low.filter(x => !x.also.length), cover = low.filter(x => x.also.length);
   const subject = `FixMi inventory update — ${techName}: ${rows.length} change${rows.length === 1 ? "" : "s"} (${where})`;
   const block = l => {
     const rs = rows.filter(r => r.loc === l);
@@ -201,8 +252,11 @@ function summaryBody({ master, techName, rows, appUrl, banner }) {
         <td style="padding:7px 10px 7px 0;border-bottom:1px solid #eef0f3;font-size:13px;color:#374151;vertical-align:top">${esc(r.what)}</td>
         <td style="padding:7px 0;border-bottom:1px solid #eef0f3;font-size:13px;color:#111827;text-align:right;white-space:nowrap;vertical-align:top">${esc(r.now)}</td></tr>`).join("");
   };
-  const needHtml = need.length ? `<tr><td style="padding:6px 24px 4px"><div style="font-size:14px;font-weight:800;color:#111827;margin-top:8px">Needs buying there now</div>
-      ${need.map(x => `<div style="font-size:13px;color:#374151;margin-top:5px"><b style="color:${x.level === "out" ? "#991b1b" : "#9a3412"}">${x.level === "out" ? "OUT" : "LOW"}</b> &nbsp;${esc(x.it.name)} — ${esc(locName(master, x.it.loc))} · ${x.n <= 0 ? "none left" : esc(x.n + " left")}${priceText(x.it) ? " · " + esc(priceText(x.it)) : ""}</div>`).join("")}</td></tr>` : "";
+  const lowLine = x => `<div style="font-size:13px;color:#374151;margin-top:5px"><b style="color:${x.level === "out" ? "#991b1b" : "#9a3412"}">${x.level === "out" ? "OUT" : "LOW"}</b> &nbsp;${esc(x.it.name)} — ${esc(locName(master, x.it.loc))} · ${x.n <= 0 ? "none left" : esc(x.n + " left")}${x.also.length ? ` · <span style="color:#047857">${esc(alsoText(x.also))}</span>` : (priceText(x.it) ? " · " + esc(priceText(x.it)) : "")}</div>`;
+  const needHtml = (need.length ? `<tr><td style="padding:6px 24px 4px"><div style="font-size:14px;font-weight:800;color:#111827;margin-top:8px">Needs buying there now</div>
+      ${need.map(lowLine).join("")}</td></tr>` : "") +
+    (cover.length ? `<tr><td style="padding:6px 24px 4px"><div style="font-size:14px;font-weight:800;color:#111827;margin-top:8px">Low there, but on hand elsewhere</div>
+      ${cover.map(lowLine).join("")}</td></tr>` : "");
   const html = `<!doctype html><html><body style="margin:0;background:#f3f4f6;font-family:-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif">
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f3f4f6;padding:24px 0"><tr><td align="center">
 <table role="presentation" width="560" cellpadding="0" cellspacing="0" style="max-width:560px;width:100%;background:#fff;border-radius:12px;overflow:hidden;border:1px solid #e5e7eb">
@@ -218,6 +272,7 @@ function summaryBody({ master, techName, rows, appUrl, banner }) {
   const text = [`${techName} updated ${where}`, "",
     ...locs.flatMap(l => [locName(master, l).toUpperCase(), ...rows.filter(r => r.loc === l).map(r => `  ${r.name} — ${r.what} — now ${r.now}`), ""]),
     ...(need.length ? ["NEEDS BUYING THERE NOW", ...need.map(x => `  ${x.level === "out" ? "OUT" : "LOW"} ${x.it.name} — ${locName(master, x.it.loc)} — ${x.n <= 0 ? "none left" : x.n + " left"}`), ""] : []),
+    ...(cover.length ? ["LOW THERE, BUT ON HAND ELSEWHERE", ...cover.map(x => `  ${x.level === "out" ? "OUT" : "LOW"} ${x.it.name} — ${locName(master, x.it.loc)} — ${x.n <= 0 ? "none left" : x.n + " left"} — ${alsoText(x.also)}`), ""] : []),
     appUrl].join("\n");
   return { subject, html, text };
 }
@@ -279,7 +334,9 @@ module.exports = async (req, res) => {
       let rows = Object.entries(items).filter(([, it]) => it && it.name).map(([id, it]) => {
         const n = count(it); return { id, it, n, level: n <= 0 ? "out" : (n <= warnAt(it) ? "low" : "ok"), where: locName(master, it.loc) };
       }).filter(x => x.level !== "ok").slice(0, 5);
-      if (!rows.length) rows = [{ id: "sample", it: { name: "Faceplate, single gang (sample)", pack: 10, price: 4.5, per: "pack", warn: 10 }, n: 8, level: "low", where: "Sample storeroom" }];
+      const gi = groupIndex(items);
+      rows.forEach(r => { r.also = alsoFor(master, gi, r.id, r.it, new Set()); });
+      if (!rows.length) rows = [{ id: "sample", it: { name: "Faceplate, single gang (sample)", pack: 10, price: 4.5, per: "pack", warn: 10 }, n: 8, level: "low", where: "Sample van", also: [{ where: "Sample storeroom", n: 40 }] }];
       const built = body({ master, rows, ctx: { actorName: b.actorName || "" }, appUrl: cfg.appUrl, test: true, person: to });
       const s = await sendBatch(cfg, [{ From: cfg.from, To: to, Subject: built.subject, HtmlBody: built.html, TextBody: built.text, MessageStream: cfg.stream, Tag: "stock-test", TrackOpens: false, TrackLinks: "None" }]);
       return res.status(200).json({ ok: s.ok, sent: s.sent, to: [to], failed: s.failed, testMode: prefs.testMode });
@@ -340,6 +397,12 @@ module.exports = async (req, res) => {
     let targets = [...people.values()];
     if (!targets.length) return res.status(200).json({ sent: 0, reason: "nobody to send to — add an address under Inventory → Storerooms & alerts" });
 
+    /* Where else the same item is on hand. One email goes to everybody, so it
+       names storerooms, and only the vans of technicians it is going to. */
+    const gi = groupIndex(items);
+    const vanOk = new Set(Object.entries(techs).filter(([, t]) => t && people.has(lc(t.email))).map(([id]) => VAN + id));
+    rows.forEach(r => { r.also = alsoFor(master, gi, r.id, r.it, vanOk); });
+
     const ctx = { shortId: String(b.shortId || "").slice(0, 40), actorName: String(b.actorName || "").slice(0, 80) };
     let messages;
     if (prefs.testMode) {
@@ -372,4 +435,4 @@ module.exports = async (req, res) => {
   }
 };
 // exported for tests
-module.exports._t = { count, warnAt, lastRaised, qtyText };
+module.exports._t = { count, warnAt, lastRaised, qtyText, groupIndex };
