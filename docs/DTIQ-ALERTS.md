@@ -4,8 +4,8 @@ DTiQ's 360iQ system emails `dtiq-alerts@reply.dossaniparadise.com` whenever a st
 
 | 360iQ says | What happens |
 |---|---|
-| Camera **lost** connection | A **new ticket**: IT → Camera, Unassigned, numbered like any FixMi ticket (e.g. `26183-IT-0013`). Tickets people typed in are never touched. A camera that is already on an open alert ticket doesn't get a second one. |
-| Camera **regained** connection | A short comment on the open alert ticket that lists that camera. When every camera on the ticket is back, it is marked **Finished**. No open alert ticket: nothing (logged only). |
+| Camera **lost** connection | A **new ticket for each camera** (one alert listing 3 cameras = 3 tickets, because each may be fixed differently): IT → Camera, Unassigned, numbered like any FixMi ticket (e.g. `26183-IT-0013`). Tickets people typed in are never touched. A camera that is already on an open alert ticket doesn't get a second one. |
+| Camera **regained** connection | A short comment on that camera's open alert ticket, and the ticket is marked **Finished**. (Older tickets that list several cameras are marked Finished only when every camera on them is back.) No open alert ticket: nothing (logged only). |
 | Location matches no store | Nothing written. IT gets an email: **"[360iQ alert not filed] …"** |
 
 Tickets opened this way show **"360iQ Alerts (automatic)"** as the opener and carry `source: "360iq-alert"`. Emails about them go out through `/api/notify`, the same as every other ticket. Nothing is ever closed automatically.
