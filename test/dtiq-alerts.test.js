@@ -167,13 +167,30 @@ test("one alert listing two cameras → two tickets, one per camera", async () =
   assert.equal(n2, n1 + 1, "numbers follow on from each other");
 });
 
-test("3+ cameras down at once → each ticket is urgent", async () => {
+test("camera tickets are always normal priority, even when 3 drop at once", async () => {
   const master = fakeMaster();
   installFetch(master);
   await load().handleDtiqAlert(offlineAlert("BK - 26183 (Denton)", ["Back Office", "Lobby", "Drive Thru"], "three-1"));
   const mine = Object.values(master.maintenanceTickets).filter(x => x.source === "360iq-alert");
   assert.equal(mine.length, 3);
-  mine.forEach(x => assert.equal(x.priority, "urgent"));
+  mine.forEach(x => assert.equal(x.priority, "normal"));
+});
+
+test("split: a camera listed twice on an older ticket is treated as one camera", async () => {
+  const master = fakeMaster();
+  master.maintenanceTickets.t_dup = { shortId: "26183-IT-0008", storeId: "r_denton", category: "it", subcategory: "it_camera",
+    status: "unassigned", source: "360iq-alert", priority: "urgent", comments: [],
+    dtiqAlert: { cameras: {
+      "Lobby": { name: "Lobby", state: "offline", at: 1 },
+      "lobby": { name: "Lobby", state: "online", at: 2 },
+      "back office": { name: "Back Office", state: "offline", at: 1 } }, messageIds: [] } };
+  installFetch(master);
+  await load().handleDtiqAlert(onlineAlert("BK - 26183 (Denton)", ["Drive Thru"], "dup-1"));
+  const all = Object.values(master.maintenanceTickets).filter(x => x.source === "360iq-alert");
+  assert.equal(all.length, 2, "two cameras → two tickets, not three");
+  all.forEach(x => assert.equal(x.priority, "normal"));
+  const lobby = all.find(x => /Lobby/.test(x.description));
+  assert.equal(lobby.status, "finished", "the newest Lobby entry says online");
 });
 
 test("a camera back online → its own ticket gets a comment and is marked Finished; the others stay open", async () => {
