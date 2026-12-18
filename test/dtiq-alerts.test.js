@@ -192,18 +192,32 @@ test("a camera back online → its own ticket gets a comment and is marked Finis
   assert.equal(office.status, "unassigned", "Back Office is still down, so its ticket stays open");
 });
 
-test("an older ticket listing several cameras: partly back → comment only; all back → Finished", async () => {
+test("an older ticket listing two cameras is split into one ticket per camera, with its screenshot comments", async () => {
   const master = fakeMaster();
   master.maintenanceTickets.t_old = { shortId: "26183-IT-0008", storeId: "r_denton", category: "it", subcategory: "it_camera",
-    status: "unassigned", source: "360iq-alert", comments: [],
-    dtiqAlert: { cameras: { "back office": { name: "Back Office", state: "offline" }, "back door_menu board": { name: "Back Door/Menu Board", state: "offline" } }, messageIds: [] } };
+    status: "unassigned", source: "360iq-alert", priority: "normal",
+    comments: [
+      { id: "c1", text: "Back online: Back Door/Menu Board." },
+      { id: "c2", text: "360iQ live view, Dec 18 9:30 AM: Back Door/Menu Board is back online. Screenshot attached.", photos: ["https://x/p.png"] },
+    ],
+    dtiqAlert: { cameras: { "back office": { name: "Back Office", state: "offline" }, "back door_menu board": { name: "Back Door/Menu Board", state: "online" } }, messageIds: ["m0"] } };
   installFetch(master);
-  const m = load();
-  const part = await m.handleDtiqAlert(onlineAlert("BK - 26183 (Denton)", ["Back Office"], "n1"));
-  assert.equal(part.action, "comment");
-  const all = await m.handleDtiqAlert(backOnline);
-  assert.equal(all.action, "comment+finished");
-  assert.equal(master.maintenanceTickets.t_old.status, "finished");
+  const out = await load().handleDtiqAlert(onlineAlert("BK - 26183 (Denton)", ["Lobby"], "any-alert"));
+  assert.ok(out);
+  const old = master.maintenanceTickets.t_old;
+  assert.deepEqual(Object.values(old.dtiqAlert.cameras).map(x => x.name), ["Back Office"]);
+  assert.equal(old.status, "unassigned", "Back Office is still down");
+  assert.match(old.description, /Camera offline: Back Office\./);
+  assert.match(old.comments.at(-1).text, /Back Door\/Menu Board → 26183-IT-\d{4}/);
+  const nt = Object.values(master.maintenanceTickets).find(x => x.splitFrom === "26183-IT-0008");
+  assert.ok(nt, "a new ticket was made for the other camera");
+  assert.equal(nt.status, "finished", "that camera was already back online");
+  assert.equal(nt.comments.length, 2, "both comments about that camera came along");
+  assert.deepEqual(nt.comments[1].photos, ["https://x/p.png"], "the screenshot came along");
+  // running again changes nothing: every alert ticket now has one camera
+  const before = Object.keys(master.maintenanceTickets).length;
+  await load().handleDtiqAlert(onlineAlert("BK - 26183 (Denton)", ["Lobby"], "any-alert-2"));
+  assert.equal(Object.keys(master.maintenanceTickets).length, before);
 });
 
 test("back online with no open ticket does nothing", async () => {
