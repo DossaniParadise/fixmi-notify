@@ -270,3 +270,17 @@ test("a back-online update writes only the changed fields, never the whole ticke
   assert.ok(!keys.includes(`maintenanceTickets/${id}`), "the ticket itself is not rewritten");
   assert.match(master.maintenanceTickets[id].comments[0].text, /^Back online: Lobby\.$/);
 });
+
+test("camera names with a slash never become a database field name", async () => {
+  const master = fakeMaster();
+  const writes = installFetch(master);
+  const m = load();
+  await m.handleDtiqAlert(offlineAlert("BK - 25290 (Jacksonville)", ["Outside Parking Area 1", "Lobby/Dining Room"], "s1"));
+  const bad = (o, path = "") => Object.entries(o || {}).flatMap(([k, v]) =>
+    [...(/[.$#[\]/]/.test(k) && path ? [path + "/" + k] : []), ...(v && typeof v === "object" ? bad(v, path + "/" + k) : [])]);
+  writes.forEach(w => Object.values(w).forEach(v => assert.deepEqual(bad(v, "x"), [], "no . $ # [ ] / inside any key")));
+  const t = Object.values(master.maintenanceTickets).find(x => x.source === "360iq-alert");
+  assert.deepEqual(Object.values(t.dtiqAlert.cameras).map(c => c.name).sort(), ["Lobby/Dining Room", "Outside Parking Area 1"]);
+  const back = await m.handleDtiqAlert(onlineAlert("BK - 25290 (Jacksonville)", ["Lobby/Dining Room"], "s2"));
+  assert.equal(back.action, "comment");
+});
