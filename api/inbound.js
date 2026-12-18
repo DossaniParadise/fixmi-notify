@@ -7,6 +7,9 @@
  * ticket as a comment, and then ask /api/notify to email everyone else on the
  * thread — everyone except the person who just replied.
  *
+ * Also receives DTiQ 360iQ camera alerts sent to dtiq-alerts@reply.… — those
+ * are handed straight to lib/dtiq-alerts.js (see the note there).
+ *
  * ── SETUP ───────────────────────────────────────────────────────────────────
  * 1. Postmark must be on the Pro plan (inbound isn't on Basic).
  * 2. DNS: an MX record on the subdomain `reply` → inbound.postmarkapp.com,
@@ -25,6 +28,8 @@
  * Always answers 200. Postmark retries anything else, and a retry loop on a
  * message we can't use would post the same comment again and again.
  */
+
+const dtiqAlerts = require("../lib/dtiq-alerts.js");   // DTiQ 360iQ camera alerts → tickets
 
 const DEFAULTS = {
   masterUrl: "https://alignment-api-khaki.vercel.app/api/dpm-alignment",
@@ -518,6 +523,14 @@ module.exports = async (req, res) => {
     const masterUrl = process.env.FIXMI_MASTER_URL || DEFAULTS.masterUrl;
     const writePass = process.env.FIXMI_WRITE_PASSWORD || "";
     if (!writePass) return ok({ ignored: true, reason: "FIXMI_WRITE_PASSWORD is not set — cannot write the comment" });
+
+    /* ── DTiQ 360iQ camera alerts ──────────────────────────────────────────
+       Mail to dtiq-alerts@reply.dossaniparadise.com from DTiQ's 360iQ system
+       is not a reply to a ticket: it opens or updates an IT → Camera ticket.
+       All of that lives in lib/dtiq-alerts.js. */
+    if (dtiqAlerts.isDtiqAlert(p)) {
+      return ok(await dtiqAlerts.handleDtiqAlert(p, { notify: (payload) => callNotify(payload, req) }));
+    }
 
     const why = isAutomated(p);
     if (why) { console.log("[fixmi-inbound] ignored:", why, p.From); return ok({ ignored: true, reason: why }); }

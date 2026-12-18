@@ -1,0 +1,230 @@
+/**
+ * Tests for lib/dtiq-alerts.js (DTiQ 360iQ camera alerts → FixMi tickets).
+ * Run:  node --test test/
+ * No network: the FixMi master and its write endpoint are faked below.
+ */
+const test = require("node:test");
+const assert = require("node:assert");
+const path = require("path");
+
+const backOnline = require("./fixtures/360iq-alert-back-online-denton.json");
+
+/* The same alert, as 360iQ words it when the cameras DROP (wording copied
+   from the Dec 17 alerts in the ITSupport inbox). */
+function offlineAlert(location, cameras, id = "msg-offline-1") {
+  return {
+    ...backOnline,
+    MessageID: id,
+    Subject: `Camera Offline | Location ${location}`,
+    HtmlBody: `<p>Hello,</p><p>The camera${cameras.length > 1 ? "s" : ""} at location ${location} lost connection.</p><ul>` +
+      cameras.map(c => `<li>Camera name: ${c}</li>`).join("") + `</ul><img src="https://x.awstrack.me/p.gif">`,
+  };
+}
+function onlineAlert(location, cameras, id = "msg-online-1") {
+  return {
+    ...backOnline,
+    MessageID: id,
+    Subject: `Camera Offline | Location ${location}`,
+    HtmlBody: `<p>Hello,</p><p>The camera at location ${location} \n\thas regained connection.</p><ul>` +
+      cameras.map(c => `<li>Camera name: ${c}</li>`).join("") + `</ul>`,
+  };
+}
+
+/* A small fake FixMi master, shaped like the real one. */
+function fakeMaster() {
+  return {
+    restaurants: {
+      r_denton: { storeName: "Burger King #26183 Denton", storeNumber: "26183", division: "bk" },
+      r_paris: { storeName: "Burger King #2390 Paris", storeNumber: "02390", division: "bk" },
+      r_qs13: { storeName: "Paradise Quick Stop #13 Hooks", storeNumber: "13", division: "cstore" },
+      r_bk13: { storeName: "Burger King #13 Nowhere", storeNumber: "13", division: "bk" },
+      r_jax: { storeName: "Burger King #25290 Jacksonville", storeNumber: "25290" },
+    },
+    admins: { ticketSeq: { "26183-IT": 12 } },
+    maintenanceTickets: {
+      t_old: { shortId: "26183-IT-0012", storeId: "r_denton", category: "it", subcategory: "it_headset_intercom", status: "closed" },
+    },
+  };
+}
+
+/* Fake fetch: GET returns the master, POST records the write and applies it. */
+function installFetch(master) {
+  const writes = [];
+  global.fetch = async (url, opts = {}) => {
+    if (!opts.method || opts.method === "GET") return { ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(master)) };
+    if (String(url).includes("postmarkapp.com")) { writes.push({ email: JSON.parse(opts.body) }); return { ok: true, status: 200, json: async () => ({}) }; }
+    const body = JSON.parse(opts.body);
+    writes.push(body.updates);
+    for (const [k, v] of Object.entries(body.updates)) {
+      const parts = k.split("/");
+      let o = master;
+      parts.slice(0, -1).forEach(p => { o[p] = o[p] || {}; o = o[p]; });
+      o[parts[parts.length - 1]] = v;
+    }
+    return { ok: true, status: 200, text: async () => "" };
+  };
+  return writes;
+}
+
+function load(env) {
+  Object.assign(process.env, { FIXMI_WRITE_PASSWORD: "x", POSTMARK_TOKEN: "t", DTIQ_ALERTS_ENABLED: "1", ...env });
+  delete require.cache[require.resolve("../lib/dtiq-alerts.js")];
+  return require("../lib/dtiq-alerts.js");
+}
+
+test("recognises a real 360iQ alert and checks it is signed by dtiq.com", () => {
+  const m = load();
+  assert.equal(m.isDtiqAlert(backOnline), true);
+  assert.equal(m._internals.isAuthentic(backOnline), true);
+  const forged = { ...backOnline, Headers: [{ Name: "X-Spam-Tests", Value: "SPF_FAIL" }, { Name: "Received-SPF", Value: "fail" }] };
+  assert.equal(m._internals.isAuthentic(forged), false);
+  const reply = { ...backOnline, From: "bert@dossaniparadise.com", FromFull: { Email: "bert@dossaniparadise.com" } };
+  assert.equal(m.isDtiqAlert(reply), false, "an ordinary ticket reply is not an alert");
+});
+
+test("reads the HTML-only alert: back online, location, camera", () => {
+  const a = load()._internals.parseAlert(backOnline);
+  assert.equal(a.kind, "online");
+  assert.equal(a.location, "BK - 26183 (Denton)");
+  assert.deepEqual(a.cameras, ["Back Door/Menu Board"]);
+});
+
+test("reads a lost-connection alert with several cameras", () => {
+  const a = load()._internals.parseAlert(offlineAlert("Paradise Quick Stop 13", ["Pumps 1", "Back Door", "Gas Pumps - 2"]));
+  assert.equal(a.kind, "offline");
+  assert.equal(a.location, "Paradise Quick Stop 13");
+  assert.deepEqual(a.cameras, ["Pumps 1", "Back Door", "Gas Pumps - 2"]);
+});
+
+test("matches stores by number, by brand when numbers collide, and refuses to guess", () => {
+  const { matchStore } = load()._internals;
+  const master = fakeMaster();
+  assert.equal(matchStore(master, "BK - 26183 (Denton)").storeId, "r_denton");
+  assert.equal(matchStore(master, "BK - 2390 (Paris)").storeId, "r_paris", "02390 and 2390 are the same store");
+  assert.equal(matchStore(master, "Paradise Quick Stop 13").storeId, "r_qs13", "Quick Stop 13, not Burger King 13");
+  assert.equal(matchStore(master, "Tortas - D.F.").storeId, null);
+});
+
+test("offline with nothing open → new IT → Camera ticket, numbered like the app", async () => {
+  const master = fakeMaster();
+  const writes = installFetch(master);
+  const sent = [];
+  const out = await load().handleDtiqAlert(offlineAlert("BK - 26183 (Denton)", ["Back Office", "Back Door/Menu Board"]), { notify: p => sent.push(p) });
+  assert.equal(out.action, "create");
+  assert.equal(out.ticket, "26183-IT-0013", "next after the 0012 already used");
+  assert.deepEqual(writes[0], { "admins/ticketSeq/26183-IT": 13 }, "number reserved before the ticket is written");
+  const t = Object.values(master.maintenanceTickets).find(x => x.shortId === "26183-IT-0013");
+  assert.equal(t.category, "it");
+  assert.equal(t.subcategory, "it_camera");
+  assert.equal(t.status, "unassigned");
+  assert.equal(t.source, "360iq-alert");
+  assert.equal(t.createdByName, "360iQ Alerts (automatic)");
+  assert.match(t.description, /Back Office/);
+  assert.equal(sent[0].event, "created");
+});
+
+test("offline again → comment on the open ticket, no duplicate ticket", async () => {
+  const master = fakeMaster();
+  installFetch(master);
+  const m = load();
+  await m.handleDtiqAlert(offlineAlert("BK - 26183 (Denton)", ["Back Office"], "a1"));
+  const out = await m.handleDtiqAlert(offlineAlert("BK - 26183 (Denton)", ["Lobby"], "a2"));
+  assert.equal(out.action, "comment");
+  const open = Object.values(master.maintenanceTickets).filter(x => x.source === "360iq-alert");
+  assert.equal(open.length, 1);
+  assert.equal(open[0].comments.length, 1);
+});
+
+test("same email twice (Postmark retry) is only handled once", async () => {
+  const master = fakeMaster();
+  installFetch(master);
+  const m = load();
+  await m.handleDtiqAlert(offlineAlert("BK - 26183 (Denton)", ["Back Office"], "same-id"));
+  const again = await m.handleDtiqAlert(offlineAlert("BK - 26183 (Denton)", ["Back Office"], "same-id"));
+  assert.equal(again.reason, "already handled");
+});
+
+test("every camera back → comment and move to Waiting; partly back → comment only", async () => {
+  const master = fakeMaster();
+  installFetch(master);
+  const m = load();
+  await m.handleDtiqAlert(offlineAlert("BK - 26183 (Denton)", ["Back Office", "Back Door/Menu Board"], "o1"));
+  const part = await m.handleDtiqAlert(onlineAlert("BK - 26183 (Denton)", ["Back Office"], "n1"));
+  assert.equal(part.action, "comment");
+  const all = await m.handleDtiqAlert(backOnline);   // the real Denton "regained" email: Back Door/Menu Board
+  assert.equal(all.action, "comment+waiting");
+  const t = Object.values(master.maintenanceTickets).find(x => x.source === "360iq-alert");
+  assert.equal(t.status, "waiting");
+  assert.equal(t.waitingReason, "Other");
+});
+
+test("back online with no open ticket does nothing", async () => {
+  const master = fakeMaster();
+  const writes = installFetch(master);
+  const out = await load().handleDtiqAlert(backOnline);
+  assert.equal(out.action, "none");
+  assert.equal(writes.length, 0);
+});
+
+test("unknown store → nothing written, IT gets a fallback email", async () => {
+  const master = fakeMaster();
+  const writes = installFetch(master);
+  const out = await load().handleDtiqAlert(offlineAlert("Tortas - D.F.", ["Front"]));
+  assert.equal(out.unmatched, "Tortas - D.F.");
+  assert.equal(writes.length, 1);
+  assert.match(writes[0].email.Subject, /^\[360iQ alert not filed\]/);
+});
+
+test("PREVIEW mode (DTIQ_ALERTS_ENABLED not 1) writes nothing and emails nobody", async () => {
+  const master = fakeMaster();
+  const writes = installFetch(master);
+  const sent = [];
+  const out = await load({ DTIQ_ALERTS_ENABLED: "0" }).handleDtiqAlert(offlineAlert("BK - 26183 (Denton)", ["Back Office"]), { notify: p => sent.push(p) });
+  assert.equal(out.mode, "PREVIEW");
+  assert.equal(out.action, "create");
+  assert.equal(writes.length, 0);
+  assert.equal(sent.length, 0);
+});
+
+/* An Outlook forward from ITSupport of a Dec 17 alert, as Postmark would
+   deliver it: new sender, new Message ID, the original 360iQ text inside. */
+function forwarded(location, cameras, lost = true, id = "fwd-1") {
+  const original = `The camera${cameras.length > 1 ? "s" : ""} at location ${location} ${lost ? "lost connection" : "has regained connection"}.`;
+  return {
+    From: "ITSupport@dossaniparadise.com",
+    FromFull: { Email: "ITSupport@dossaniparadise.com", Name: "Usman Khan" },
+    To: "dtiq-alerts@reply.dossaniparadise.com",
+    ToFull: [{ Email: "dtiq-alerts@reply.dossaniparadise.com" }],
+    OriginalRecipient: "dtiq-alerts@reply.dossaniparadise.com",
+    Subject: `FW: Camera Offline | Location ${location}`,
+    MessageID: id,
+    TextBody: `Thank You,\nUsman Khan\nIT Coordinator\n\n________________________________\nFrom: 360iQSystem@dtiq.com <360iQSystem@dtiq.com>\nSent: Thursday, December 17, 2026 3:15 PM\nTo: Usman Khan <ITSupport@dossaniparadise.com>\nSubject: Camera Offline | Location ${location}\n\nHello,\n\n${original}\n\n` +
+      cameras.map(c => `  *   Camera name: ${c}`).join("\n"),
+    HtmlBody: "",
+    Headers: [{ Name: "X-Spam-Tests", Value: "DKIM_SIGNED,DKIM_VALID,DKIM_VALID_AU,SPF_PASS" }],
+  };
+}
+
+test("a 360iQ alert forwarded from ITSupport is filed like the original", async () => {
+  const m = load();
+  const fwd = forwarded("BK - 25290 (Jacksonville)", ["Outside Parking Area 1", "Lobby/Dining Room"]);
+  assert.equal(m.isDtiqAlert(fwd), true);
+  const a = m._internals.parseAlert(fwd);
+  assert.equal(a.kind, "offline");
+  assert.equal(a.location, "BK - 25290 (Jacksonville)");
+  assert.deepEqual(a.cameras, ["Outside Parking Area 1", "Lobby/Dining Room"]);
+
+  const master = fakeMaster();
+  installFetch(master);
+  const out = await m.handleDtiqAlert(fwd);
+  assert.equal(out.action, "create");
+  assert.match(out.ticket, /^25290-IT-0001$/);
+  const again = await m.handleDtiqAlert({ ...fwd, MessageID: "fwd-2" });
+  assert.equal(again.reason, "already handled", "forwarding the same alert twice files it once");
+});
+
+test("a forward from someone not on the forwarders list is not treated as an alert", () => {
+  const m = load();
+  const fwd = { ...forwarded("BK - 25290 (Jacksonville)", ["Lobby"]), From: "someone@gmail.com", FromFull: { Email: "someone@gmail.com" } };
+  assert.equal(m.isDtiqAlert(fwd), false);
+});
