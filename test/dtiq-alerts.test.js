@@ -154,7 +154,7 @@ test("same email twice (Postmark retry) is only handled once", async () => {
   assert.equal(again.reason, "already handled");
 });
 
-test("every camera back → comment and move to Waiting; partly back → comment only", async () => {
+test("every camera back → comment and mark Finished; partly back → comment only", async () => {
   const master = fakeMaster();
   installFetch(master);
   const m = load();
@@ -162,10 +162,10 @@ test("every camera back → comment and move to Waiting; partly back → comment
   const part = await m.handleDtiqAlert(onlineAlert("BK - 26183 (Denton)", ["Back Office"], "n1"));
   assert.equal(part.action, "comment");
   const all = await m.handleDtiqAlert(backOnline);   // the real Denton "regained" email: Back Door/Menu Board
-  assert.equal(all.action, "comment+waiting");
+  assert.equal(all.action, "comment+finished");
   const t = Object.values(master.maintenanceTickets).find(x => x.source === "360iq-alert");
-  assert.equal(t.status, "waiting");
-  assert.equal(t.waitingReason, "Other");
+  assert.equal(t.status, "finished");
+  assert.ok(t.finishedAt, "finishedAt set, as FixMi does");
 });
 
 test("back online with no open ticket does nothing", async () => {
