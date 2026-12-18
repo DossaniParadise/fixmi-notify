@@ -154,18 +154,56 @@ test("same email twice (Postmark retry) is only handled once", async () => {
   assert.equal(again.reason, "already handled");
 });
 
-test("every camera back → comment and mark Finished; partly back → comment only", async () => {
+test("one alert listing two cameras → two tickets, one per camera", async () => {
+  const master = fakeMaster();
+  installFetch(master);
+  const out = await load().handleDtiqAlert(offlineAlert("BK - 26183 (Denton)", ["Back Office", "Back Door/Menu Board"], "two-1"));
+  assert.equal(out.tickets.length, 2);
+  const mine = Object.values(master.maintenanceTickets).filter(x => x.source === "360iq-alert");
+  assert.equal(mine.length, 2);
+  mine.forEach(x => assert.equal(Object.keys(x.dtiqAlert.cameras).length, 1, "each ticket holds exactly one camera"));
+  const ids = mine.map(x => x.shortId).sort();
+  const [n1, n2] = ids.map(s => parseInt(s.split("-").pop(), 10));
+  assert.equal(n2, n1 + 1, "numbers follow on from each other");
+});
+
+test("3+ cameras down at once → each ticket is urgent", async () => {
+  const master = fakeMaster();
+  installFetch(master);
+  await load().handleDtiqAlert(offlineAlert("BK - 26183 (Denton)", ["Back Office", "Lobby", "Drive Thru"], "three-1"));
+  const mine = Object.values(master.maintenanceTickets).filter(x => x.source === "360iq-alert");
+  assert.equal(mine.length, 3);
+  mine.forEach(x => assert.equal(x.priority, "urgent"));
+});
+
+test("a camera back online → its own ticket gets a comment and is marked Finished; the others stay open", async () => {
   const master = fakeMaster();
   installFetch(master);
   const m = load();
   await m.handleDtiqAlert(offlineAlert("BK - 26183 (Denton)", ["Back Office", "Back Door/Menu Board"], "o1"));
-  const part = await m.handleDtiqAlert(onlineAlert("BK - 26183 (Denton)", ["Back Office"], "n1"));
-  assert.equal(part.action, "comment");
   const all = await m.handleDtiqAlert(backOnline);   // the real Denton "regained" email: Back Door/Menu Board
   assert.equal(all.action, "comment+finished");
-  const t = Object.values(master.maintenanceTickets).find(x => x.source === "360iq-alert");
-  assert.equal(t.status, "finished");
-  assert.ok(t.finishedAt, "finishedAt set, as FixMi does");
+  const tickets = Object.values(master.maintenanceTickets).filter(x => x.source === "360iq-alert");
+  const door = tickets.find(x => /Back Door/.test(x.description));
+  const office = tickets.find(x => /Back Office/.test(x.description));
+  assert.equal(door.status, "finished");
+  assert.ok(door.finishedAt, "finishedAt set, as FixMi does");
+  assert.match(door.comments[0].text, /^Back online: Back Door\/Menu Board\. Marked Finished\.$/);
+  assert.equal(office.status, "unassigned", "Back Office is still down, so its ticket stays open");
+});
+
+test("an older ticket listing several cameras: partly back → comment only; all back → Finished", async () => {
+  const master = fakeMaster();
+  master.maintenanceTickets.t_old = { shortId: "26183-IT-0008", storeId: "r_denton", category: "it", subcategory: "it_camera",
+    status: "unassigned", source: "360iq-alert", comments: [],
+    dtiqAlert: { cameras: { "back office": { name: "Back Office", state: "offline" }, "back door_menu board": { name: "Back Door/Menu Board", state: "offline" } }, messageIds: [] } };
+  installFetch(master);
+  const m = load();
+  const part = await m.handleDtiqAlert(onlineAlert("BK - 26183 (Denton)", ["Back Office"], "n1"));
+  assert.equal(part.action, "comment");
+  const all = await m.handleDtiqAlert(backOnline);
+  assert.equal(all.action, "comment+finished");
+  assert.equal(master.maintenanceTickets.t_old.status, "finished");
 });
 
 test("back online with no open ticket does nothing", async () => {
@@ -262,13 +300,13 @@ test("a back-online update writes only the changed fields, never the whole ticke
   const writes = installFetch(master);
   const m = load();
   await m.handleDtiqAlert(offlineAlert("BK - 26183 (Denton)", ["Back Office", "Lobby"], "p1"));
-  const id = Object.keys(master.maintenanceTickets).find(k => master.maintenanceTickets[k].source === "360iq-alert");
+  const id = Object.keys(master.maintenanceTickets).find(k => master.maintenanceTickets[k].source === "360iq-alert" && /Lobby/.test(master.maintenanceTickets[k].description));
   writes.length = 0;
   await m.handleDtiqAlert(onlineAlert("BK - 26183 (Denton)", ["Lobby"], "p2"));
   const keys = Object.keys(writes[0]);
   assert.ok(keys.includes(`maintenanceTickets/${id}/comments/0`));
   assert.ok(!keys.includes(`maintenanceTickets/${id}`), "the ticket itself is not rewritten");
-  assert.match(master.maintenanceTickets[id].comments[0].text, /^Back online: Lobby\.$/);
+  assert.match(master.maintenanceTickets[id].comments[0].text, /^Back online: Lobby\. Marked Finished\.$/);
 });
 
 test("camera names with a slash never become a database field name", async () => {
@@ -279,10 +317,11 @@ test("camera names with a slash never become a database field name", async () =>
   const bad = (o, path = "") => Object.entries(o || {}).flatMap(([k, v]) =>
     [...(/[.$#[\]/]/.test(k) && path ? [path + "/" + k] : []), ...(v && typeof v === "object" ? bad(v, path + "/" + k) : [])]);
   writes.forEach(w => Object.values(w).forEach(v => assert.deepEqual(bad(v, "x"), [], "no . $ # [ ] / inside any key")));
-  const t = Object.values(master.maintenanceTickets).find(x => x.source === "360iq-alert");
-  assert.deepEqual(Object.values(t.dtiqAlert.cameras).map(c => c.name).sort(), ["Lobby/Dining Room", "Outside Parking Area 1"]);
+  const names = Object.values(master.maintenanceTickets).filter(x => x.source === "360iq-alert")
+    .flatMap(x => Object.values(x.dtiqAlert.cameras).map(c => c.name)).sort();
+  assert.deepEqual(names, ["Lobby/Dining Room", "Outside Parking Area 1"]);
   const back = await m.handleDtiqAlert(onlineAlert("BK - 25290 (Jacksonville)", ["Lobby/Dining Room"], "s2"));
-  assert.equal(back.action, "comment");
+  assert.equal(back.action, "comment+finished");
 });
 
 test("alert tickets never carry an email address FixMi would mail back to itself", async () => {
