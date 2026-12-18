@@ -194,9 +194,14 @@ function recipientsFor(master, ticket, opts) {
       : ((prefs.pri || {})[key] || {})[event];
     return !Array.isArray(list) || list.includes(pri);
   };
+  /* Addresses on the reply subdomain (reply+<ticket>@…, dtiq-alerts@…) are
+     FixMi's own inboxes, not people. Mailing one would feed FixMi's email
+     straight back into /api/inbound. */
+  const replyDomain = lc(process.env.FIXMI_REPLY_DOMAIN || "reply.dossaniparadise.com");
   const put = (email, name, role, key) => {
     if (key && !wants(key, email)) return;                 // off for this event, priority, or person
     const e = lc(email);
+    if (replyDomain && e.endsWith("@" + replyDomain)) return;
     if (e && e.includes("@") && !out.has(e)) out.set(e, { email: e, name: name || e, role });
   };
   const dir = (master.directors || {})[store.assignedDirectorId];
