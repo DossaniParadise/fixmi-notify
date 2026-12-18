@@ -123,16 +123,26 @@ test("offline with nothing open → new IT → Camera ticket, numbered like the 
   assert.equal(sent[0].event, "created");
 });
 
-test("offline again → comment on the open ticket, no duplicate ticket", async () => {
+test("another camera at the same store → its own new ticket; the same camera again → nothing", async () => {
   const master = fakeMaster();
   installFetch(master);
   const m = load();
   await m.handleDtiqAlert(offlineAlert("BK - 26183 (Denton)", ["Back Office"], "a1"));
-  const out = await m.handleDtiqAlert(offlineAlert("BK - 26183 (Denton)", ["Lobby"], "a2"));
-  assert.equal(out.action, "comment");
-  const open = Object.values(master.maintenanceTickets).filter(x => x.source === "360iq-alert");
-  assert.equal(open.length, 1);
-  assert.equal(open[0].comments.length, 1);
+  const other = await m.handleDtiqAlert(offlineAlert("BK - 26183 (Denton)", ["Lobby"], "a2"));
+  assert.equal(other.action, "create");
+  const repeat = await m.handleDtiqAlert(offlineAlert("BK - 26183 (Denton)", ["Back Office"], "a3"));
+  assert.equal(repeat.action, "none", "Back Office is already on an open alert ticket");
+  assert.equal(Object.values(master.maintenanceTickets).filter(x => x.source === "360iq-alert").length, 2);
+});
+
+test("a ticket someone typed in by hand is never commented on: the alert gets its own ticket", async () => {
+  const master = fakeMaster();
+  master.maintenanceTickets.t_human = { shortId: "26183-IT-0006", storeId: "r_denton", category: "it", subcategory: "it_camera",
+    status: "assigned", description: "Back office camera", comments: [{ id: "c1", text: "old" }] };
+  installFetch(master);
+  const out = await load().handleDtiqAlert(offlineAlert("BK - 26183 (Denton)", ["Back Office"], "h1"));
+  assert.equal(out.action, "create");
+  assert.equal(master.maintenanceTickets.t_human.comments.length, 1, "the hand-made ticket is untouched");
 });
 
 test("same email twice (Postmark retry) is only handled once", async () => {
@@ -227,4 +237,36 @@ test("a forward from someone not on the forwarders list is not treated as an ale
   const m = load();
   const fwd = { ...forwarded("BK - 25290 (Jacksonville)", ["Lobby"]), From: "someone@gmail.com", FromFull: { Email: "someone@gmail.com" } };
   assert.equal(m.isDtiqAlert(fwd), false);
+});
+
+test("a write the database refuses once (HTTP 500) is retried and succeeds", async () => {
+  const master = fakeMaster();
+  installFetch(master);
+  const real = global.fetch;
+  let failed = 0;
+  global.fetch = async (url, opts = {}) => {
+    if (opts.method === "POST" && !String(url).includes("postmark") && failed === 0) {
+      failed++;
+      return { ok: false, status: 500, text: async () => '{"error":"Failed to write to database"}' };
+    }
+    return real(url, opts);
+  };
+  const out = await load().handleDtiqAlert(offlineAlert("BK - 26183 (Denton)", ["Back Office"], "retry-1"));
+  assert.equal(out.action, "create");
+  assert.equal(failed, 1);
+  assert.ok(Object.values(master.maintenanceTickets).some(t => t.source === "360iq-alert"), "ticket written on the retry");
+});
+
+test("a back-online update writes only the changed fields, never the whole ticket", async () => {
+  const master = fakeMaster();
+  const writes = installFetch(master);
+  const m = load();
+  await m.handleDtiqAlert(offlineAlert("BK - 26183 (Denton)", ["Back Office", "Lobby"], "p1"));
+  const id = Object.keys(master.maintenanceTickets).find(k => master.maintenanceTickets[k].source === "360iq-alert");
+  writes.length = 0;
+  await m.handleDtiqAlert(onlineAlert("BK - 26183 (Denton)", ["Lobby"], "p2"));
+  const keys = Object.keys(writes[0]);
+  assert.ok(keys.includes(`maintenanceTickets/${id}/comments/0`));
+  assert.ok(!keys.includes(`maintenanceTickets/${id}`), "the ticket itself is not rewritten");
+  assert.match(master.maintenanceTickets[id].comments[0].text, /^Back online: Lobby\.$/);
 });
