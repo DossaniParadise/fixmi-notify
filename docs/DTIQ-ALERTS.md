@@ -5,7 +5,7 @@ DTiQ's 360iQ system emails `dtiq-alerts@reply.dossaniparadise.com` whenever a st
 | 360iQ says | What happens |
 |---|---|
 | Camera **lost** connection | A **new ticket**: IT → Camera, Unassigned, numbered like any FixMi ticket (e.g. `26183-IT-0013`). Tickets people typed in are never touched. A camera that is already on an open alert ticket doesn't get a second one. |
-| Camera **regained** connection | A short comment on the open alert ticket that lists that camera. If every camera on it is back and nobody has picked it up, it moves to **Waiting** (reason "Other") for a person to confirm and close. No open alert ticket: nothing (logged only). |
+| Camera **regained** connection | A short comment on the open alert ticket that lists that camera. When every camera on the ticket is back, it is marked **Finished**. No open alert ticket: nothing (logged only). |
 | Location matches no store | Nothing written. IT gets an email: **"[360iQ alert not filed] …"** |
 
 Tickets opened this way show **"360iQ Alerts (automatic)"** as the opener and carry `source: "360iq-alert"`. Emails about them go out through `/api/notify`, the same as every other ticket. Nothing is ever closed automatically.
@@ -30,7 +30,7 @@ Forward it from ITSupport@dossaniparadise.com to `dtiq-alerts@reply.dossaniparad
 |---|---|
 | `DTIQ_ALERTS_ENABLED` | `1` = write tickets. Leave unset for **preview**: alerts are read and matched, and Vercel's logs show what *would* happen, but nothing is written and nobody is emailed. |
 | `DTIQ_ALERTS_FALLBACK_TO` | Optional. Who gets the "not filed" email. Default `itsupport@dossaniparadise.com`. |
-| `DTIQ_ALERTS_ON_RECOVERY` | Optional. `waiting` (default) or `comment` to never change status. |
+| `DTIQ_ALERTS_ON_RECOVERY` | Optional. `finished` (default) or `comment` to never change status. |
 | `DTIQ_ALERTS_ADDRESS` / `DTIQ_ALERTS_SENDERS` / `DTIQ_ALERTS_FORWARDERS` | Optional. Defaults: `dtiq-alerts@reply.dossaniparadise.com` / `360iqsystem@dtiq.com` / `itsupport@dossaniparadise.com`. |
 
 ## Checking it
