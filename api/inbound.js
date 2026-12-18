@@ -531,6 +531,12 @@ module.exports = async (req, res) => {
     if (dtiqAlerts.isDtiqAlert(p)) {
       return ok(await dtiqAlerts.handleDtiqAlert(p, { notify: (payload) => callNotify(payload, req) }));
     }
+    // Anything else sent to the alerts address (a bounce, a FixMi email that
+    // found its way there) is never treated as a reply to a ticket.
+    if (dtiqAlerts.isToAlertsAddress(p)) {
+      console.log("[dtiq-alerts] ignored: mail to the alerts address that is not a 360iQ alert —", p.From, "|", p.Subject);
+      return ok({ ignored: true, reason: "sent to the alerts address but not a 360iQ alert" });
+    }
 
     const why = isAutomated(p);
     if (why) { console.log("[fixmi-inbound] ignored:", why, p.From); return ok({ ignored: true, reason: why }); }

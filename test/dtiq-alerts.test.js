@@ -284,3 +284,21 @@ test("camera names with a slash never become a database field name", async () =>
   const back = await m.handleDtiqAlert(onlineAlert("BK - 25290 (Jacksonville)", ["Lobby/Dining Room"], "s2"));
   assert.equal(back.action, "comment");
 });
+
+test("alert tickets never carry an email address FixMi would mail back to itself", async () => {
+  const master = fakeMaster();
+  installFetch(master);
+  const sent = [];
+  await load().handleDtiqAlert(offlineAlert("BK - 26183 (Denton)", ["Back Office"], "loop-1"), { notify: p => sent.push(p) });
+  const t = Object.values(master.maintenanceTickets).find(x => x.source === "360iq-alert");
+  assert.ok(!String(t.createdBy).includes("@"), "reporter is not an email address");
+  assert.ok(!String(sent[0].actorEmail).includes("@"));
+});
+
+test("FixMi's own ticket email arriving at the alerts address is ignored, not posted as a comment", async () => {
+  const m = load();
+  const echo = { ...backOnline, From: "randm@dossaniparadise.com", FromFull: { Email: "randm@dossaniparadise.com" },
+    Subject: "[13-IT-0003] Paradise Quick Stop #13 — IT", TextBody: "New comment from Itsupport", HtmlBody: "" };
+  assert.equal(m.isDtiqAlert(echo), false);
+  assert.equal(m.isToAlertsAddress(echo), true, "inbound.js drops it before ticket-reply matching");
+});
