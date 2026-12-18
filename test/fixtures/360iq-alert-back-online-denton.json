@@ -1,0 +1,23 @@
+{
+  "_note": "Real 360iQ alert as Postmark delivered it to /api/inbound on Dec 18 2026 (Postmark message 5afe4d3c-94e3-4c6a-90d7-7a84ed29944a). Received/DKIM-Signature headers trimmed.",
+  "From": "360iQSystem@dtiq.com",
+  "FromName": "",
+  "MessageStream": "inbound",
+  "FromFull": { "Email": "360iQSystem@dtiq.com", "Name": "", "MailboxHash": "" },
+  "To": "dtiq-alerts@reply.dossaniparadise.com",
+  "ToFull": [{ "Email": "dtiq-alerts@reply.dossaniparadise.com", "Name": "", "MailboxHash": "" }],
+  "OriginalRecipient": "dtiq-alerts@reply.dossaniparadise.com",
+  "Subject": "Camera Offline | Location BK - 26183 (Denton)",
+  "MessageID": "5afe4d3c-94e3-4c6a-90d7-7a84ed29944a",
+  "MailboxHash": "",
+  "Date": "Fri, 18 Dec 2026 14:15:44 +0000",
+  "TextBody": "",
+  "HtmlBody": "\n\n<p>Hello,</p>\n<p>The camera at location BK - 26183 (Denton) \n\thas regained connection.</p>\n<ul>\n\t\n\t\t<li>Camera name: Back Door/Menu Board</li>\n\t\n</ul><img alt=\"\" src=\"https://vjhhx9ti.r.us-east-1.awstrack.me/I0/010001a289823fd4/LjXZAufr6QXhmFVitkP2foOdAdU=473\" style=\"display: none; width: 1px; height: 1px;\">\n",
+  "StrippedTextReply": "",
+  "Headers": [
+    { "Name": "X-Spam-Status", "Value": "No" },
+    { "Name": "X-Spam-Tests", "Value": "DKIM_SIGNED,DKIM_VALID,DKIM_VALID_AU,FROM_STARTS_WITH_NUMS,\tHTML_IMAGE_ONLY_04,HTML_MESSAGE,HTML_MIME_NO_HTML_TAG,MIME_HTML_ONLY,\tRCVD_IN_ZEN_BLOCKED_OPENDNS,SPF_HELO_PASS,SPF_PASS,T_REMOTE_IMAGE,\tURIBL_DBL_BLOCKED_OPENDNS,URIBL_ZEN_BLOCKED_OPENDNS" },
+    { "Name": "Received-SPF", "Value": "pass (services360iq.dtiq.com: Sender is authorized to use '010001a289823fd4@services360iq.dtiq.com' in 'mfrom' identity (mechanism 'include:amazonses.com' matched)) receiver=p-pm-inboundg01c-aws-useast1c; identity=mailfrom" }
+  ],
+  "Attachments": []
+}
