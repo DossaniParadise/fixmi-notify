@@ -372,3 +372,15 @@ test("FixMi's own ticket email arriving at the alerts address is ignored, not po
   assert.equal(m.isDtiqAlert(echo), false);
   assert.equal(m.isToAlertsAddress(echo), true, "inbound.js drops it before ticket-reply matching");
 });
+
+test("matchStore: store number wins over a street number in brackets (Temple 31'st)", () => {
+  const { matchStore } = require("../lib/dtiq-alerts.js")._internals;
+  const master = { restaurants: {
+    t31: { storeNumber: "28591", storeName: "BK Temple 31st", division: "bk" },
+    tmp: { storeNumber: "26144", storeName: "BK North Temple", division: "bk" },
+    q31: { storeNumber: "31", storeName: "Other 31", division: "other" },
+  } };
+  assert.strictEqual(matchStore(master, "BK - 28591 (Temple 31'st)").storeId, "t31");
+  assert.strictEqual(matchStore(master, "BK - 28591 (Temple 31st)").storeId, "t31");
+  assert.strictEqual(matchStore(master, "BK - 26144 (North Temple)").storeId, "tmp");
+});
