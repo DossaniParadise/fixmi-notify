@@ -546,7 +546,14 @@ module.exports = async (req, res) => {
     if (!fromEmail) return ok({ ignored: true, reason: "no sender address" });
 
     // --- which ticket --------------------------------------------------------
-    const r = await fetch(masterUrl, { headers: { accept: "application/json" } });
+    /* Read past the API's one-minute cache. This reply is written back onto the
+       whole ticket, so a stale copy would undo anything done to the ticket in
+       that minute — a status change, a comment posted in the app. A unique
+       query string always reaches the database; if it is ever refused, the
+       plain read still runs. (Same approach as answer.js and notify.js.) */
+    const bust = masterUrl + (masterUrl.includes("?") ? "&" : "?") + "_fresh=" + Date.now().toString(36);
+    let r = await fetch(bust, { headers: { accept: "application/json", "cache-control": "no-cache" }, cache: "no-store" }).catch(() => null);
+    if (!r || !r.ok) r = await fetch(masterUrl, { headers: { accept: "application/json" } });
     if (!r.ok) return ok({ ignored: true, reason: `could not read the master (HTTP ${r.status})` });
     const master = await r.json();
     const tRead = Date.now();
