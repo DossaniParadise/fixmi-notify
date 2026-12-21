@@ -4,7 +4,6 @@
     "api/notify.js": { "maxDuration": 15 },
     "api/inbound.js": { "maxDuration": 20 },
     "api/answer.js": { "maxDuration": 20 },
-    "api/leadmi-login.js": { "maxDuration": 15 },
     "api/monday.js": { "maxDuration": 20 },
     "api/weekly.js": { "maxDuration": 300 },
     "api/completion.js": { "maxDuration": 300 }
