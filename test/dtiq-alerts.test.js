@@ -384,3 +384,87 @@ test("matchStore: store number wins over a street number in brackets (Temple 31'
   assert.strictEqual(matchStore(master, "BK - 28591 (Temple 31st)").storeId, "t31");
   assert.strictEqual(matchStore(master, "BK - 26144 (North Temple)").storeId, "tmp");
 });
+
+/* ── Whole store down (Usman, Dec 21) — replays Hooks, Dec 20 ─────────────── */
+const HOOKS = "BK - 26015 (Hooks)";
+const HOOKS_CAMS = ["Cooler", "Dry Storage", "Expeditor Station", "Storage Area", "Outside DT Window", "Pumps",
+  "Outside DT Stack 360", "DT POS 2", "DT POS 1", "FC POS 1", "Kitchen 360", "FC POS 2", "Office", "Dining 360"];
+function hooksMaster() {
+  const m = fakeMaster();
+  m.restaurants.r_hooks = { storeName: "Burger King #26015 Hooks", storeNumber: "26015", division: "bk" };
+  m.admins.ticketSeq["26015-IT"] = 6;
+  return m;
+}
+
+test("camera count lookup ignores punctuation and finds stores by number", () => {
+  const { cameraTotal } = load()._internals;
+  assert.equal(cameraTotal(HOOKS), 14);
+  assert.equal(cameraTotal("BK - 28591 (Temple 31'st)"), cameraTotal("BK - 28591 (Temple 31st)"));
+  assert.ok(cameraTotal("BK - 28591 (Temple 31'st)") > 0);
+  assert.equal(cameraTotal("Some Store Not In 360iQ"), 0);
+});
+
+test("whole store down → ONE Emergency System down ticket, one email", async () => {
+  const master = hooksMaster();
+  installFetch(master);
+  const sent = [];
+  const out = await load().handleDtiqAlert(offlineAlert(HOOKS, HOOKS_CAMS, "h1"), { notify: p => sent.push(p) });
+  assert.equal(out.systemDown, true);
+  const ts = Object.values(master.maintenanceTickets).filter(x => x.source === "360iq-alert");
+  assert.equal(ts.length, 1, "one ticket, not 14");
+  assert.equal(ts[0].shortId, "26015-IT-0007");
+  assert.equal(ts[0].priority, "emergency");
+  assert.match(ts[0].description, /SYSTEM DOWN: all 14 cameras offline/);
+  assert.equal(Object.keys(ts[0].dtiqAlert.cameras).length, 14);
+  assert.equal(sent.length, 1);
+});
+
+test("partial outage (some cameras) → one Normal ticket per camera, as before", async () => {
+  const master = hooksMaster();
+  installFetch(master);
+  const out = await load().handleDtiqAlert(offlineAlert(HOOKS, HOOKS_CAMS.slice(0, 3), "p1"));
+  assert.ok(!out.systemDown);
+  const ts = Object.values(master.maintenanceTickets).filter(x => x.source === "360iq-alert");
+  assert.equal(ts.length, 3);
+  assert.ok(ts.every(t => t.priority === "normal"));
+});
+
+test("Hooks weekend: down, back in two parts, down again, back → 2 tickets, 4 emails, Finished ones untouched", async () => {
+  const master = hooksMaster();
+  installFetch(master);
+  const m = load();
+  const sent = [];
+  const notify = p => sent.push(p);
+  await m.handleDtiqAlert(offlineAlert(HOOKS, HOOKS_CAMS, "a1"), { notify });                       // 1:15 AM all down
+  const first = Object.values(master.maintenanceTickets).find(x => x.shortId === "26015-IT-0007");
+  await m.handleDtiqAlert(onlineAlert(HOOKS, HOOKS_CAMS.filter((_, i) => i !== 2 && i < 9 || [10, 11, 12, 13].includes(i)).slice(0, 9), "a2"), { notify }); // 9 back
+  assert.equal(first.status, "unassigned", "still open while some are down");
+  assert.match(first.comments[0].text, /9 of 14 cameras back\. Still offline:/);
+  const left = Object.values(first.dtiqAlert.cameras).filter(x => x.state !== "online").map(x => x.name);
+  await m.handleDtiqAlert(onlineAlert(HOOKS, left, "a3"), { notify });                               // the rest back
+  assert.equal(first.status, "finished");
+  assert.match(first.comments[1].text, /All cameras back — marked Finished/);
+  // also: the System down ticket was not split by the next alert
+  assert.equal(Object.keys(first.dtiqAlert.cameras).length, 14);
+
+  await m.handleDtiqAlert(offlineAlert(HOOKS, HOOKS_CAMS, "b1"), { notify });                       // 8:15 PM all down again
+  const second = Object.values(master.maintenanceTickets).find(x => x.shortId === "26015-IT-0008");
+  assert.ok(second, "a fresh ticket for the second outage");
+  const firstComments = first.comments.length;
+  await m.handleDtiqAlert(onlineAlert(HOOKS, HOOKS_CAMS, "b2"), { notify });                        // 10:15 PM all back
+  assert.equal(second.status, "finished");
+  assert.equal(first.comments.length, firstComments, "the Finished ticket from the first outage is not commented on");
+
+  assert.equal(Object.values(master.maintenanceTickets).filter(x => x.source === "360iq-alert").length, 2);
+  assert.deepEqual(sent.map(p => p.event), ["created", "status", "created", "status"], "email on open and on Finished only");
+});
+
+test("a single camera alert while the store is System down adds no ticket", async () => {
+  const master = hooksMaster();
+  installFetch(master);
+  const m = load();
+  await m.handleDtiqAlert(offlineAlert(HOOKS, HOOKS_CAMS, "s1"));
+  const out = await m.handleDtiqAlert(offlineAlert(HOOKS, ["Office"], "s2"));
+  assert.equal(out.action, "none");
+  assert.equal(Object.values(master.maintenanceTickets).filter(x => x.source === "360iq-alert").length, 1);
+});
