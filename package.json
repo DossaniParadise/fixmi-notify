@@ -7,6 +7,6 @@
     "node": ">=18"
   },
   "scripts": {
-    "test": "node --test test/dtiq-alerts.test.js"
+    "test": "node --test test/dtiq-alerts.test.js test/camera-recipients.test.js"
   }
 }
