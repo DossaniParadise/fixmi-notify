@@ -11,6 +11,10 @@ DTiQ's 360iQ system emails `dtiq-alerts@reply.dossaniparadise.com` whenever a st
 
 Tickets opened this way show **"360iQ Alerts (automatic)"** as the opener and carry `source: "360iq-alert"`. Emails about them go out through `/api/notify`, the same as every other ticket. Nothing is ever closed automatically.
 
+## Who gets the emails
+
+FixMi → Settings → Email → **Who gets what** → **DTiQ camera tickets**. With separate rules off, camera tickets follow the main table. With them on, they follow their own table, plus an "Also send camera emails to" list. **One person** sets a single person's camera emails. Emergency = whole store down, Normal = a single camera. This covers only tickets the alerts open, not camera tickets people type in.
+
 ## Filing an alert that only reached an inbox
 
 Forward it from ITSupport@dossaniparadise.com to `dtiq-alerts@reply.dossaniparadise.com`. It is handled exactly like an alert from DTiQ. Forward older alerts first, so "back online" lands after "offline". Forwarding the same alert twice files it once. Only addresses in `DTIQ_ALERTS_FORWARDERS` (default: ITSupport) can do this.

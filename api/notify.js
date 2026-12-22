@@ -100,7 +100,16 @@ const PREF_DEFAULTS = {
      Only the parts actually set are honoured, so someone can be given their own
      answer on comments while still following their role for everything else. */
   people: {},
+  /* Tickets the 360iQ alerts open by themselves (lib/dtiq-alerts.js). With
+     `own` off they follow the table above like any other ticket. With it on
+     they follow this one instead. alsoTo gets every camera email; `always`
+     says whether the "Always copy" list is included. */
+  cameras: { own: false, roles: {}, pri: {}, alsoTo: [], always: true },
 };
+/** A ticket opened automatically by a DTiQ 360iQ alert, not typed in by a person. */
+function isCameraAlertTicket(t) {
+  return !!t && (t.source === "360iq-alert" || t.createdBy === "360iq-alerts" || !!t.dtiqAlert);
+}
 const PRIORITIES = ["emergency", "urgent", "normal"];
 /** Read Settings → Email out of the master, falling back to sane defaults. */
 function prefsFrom(master) {
@@ -148,6 +157,15 @@ function prefsFrom(master) {
             if (Array.isArray(list)) rec.pri[ev] = list.map(lc).filter(x => PRIORITIES.includes(x));
           });
         }
+        if (v.cam && typeof v.cam === "object") {         // their own answer for camera tickets
+          const cam = { roles: {}, pri: {} };
+          EVENTS.forEach(ev => {
+            const on = (v.cam.roles || {})[ev], list = (v.cam.pri || {})[ev];
+            if (typeof on === "boolean") cam.roles[ev] = on;
+            if (Array.isArray(list)) cam.pri[ev] = list.map(lc).filter(x => PRIORITIES.includes(x));
+          });
+          if (Object.keys(cam.roles).length || Object.keys(cam.pri).length) rec.cam = cam;
+        }
         if (typeof v.weekly === "boolean") rec.weekly = v.weekly;
         if (Object.keys(rec).length) p.people[e] = rec;
       });
@@ -156,6 +174,20 @@ function prefsFrom(master) {
       const v = raw[k];
       p[k] = (Array.isArray(v) ? v : String(v || "").split(/[,;\s]+/)).map(lc).filter(e => e.includes("@"));
     });
+    if (raw.cameras && typeof raw.cameras === "object") {
+      const c = raw.cameras;
+      p.cameras.own = c.own === true;
+      p.cameras.always = c.always !== false;
+      p.cameras.alsoTo = (Array.isArray(c.alsoTo) ? c.alsoTo : String(c.alsoTo || "").split(/[,;\s]+/)).map(lc).filter(e => e.includes("@"));
+      Object.keys(p.roles).forEach(role => {
+        p.cameras.roles[role] = {}; p.cameras.pri[role] = {};
+        EVENTS.forEach(e => {
+          const on = ((c.roles || {})[role] || {})[e], list = ((c.pri || {})[role] || {})[e];
+          p.cameras.roles[role][e] = on === true;
+          if (Array.isArray(list)) p.cameras.pri[role][e] = list.map(lc).filter(x => PRIORITIES.includes(x));
+        });
+      });
+    }
     if (raw.completion && typeof raw.completion === "object") {
       p.completion.on = !!raw.completion.on;
       const to = raw.completion.to;
@@ -183,8 +215,25 @@ function recipientsFor(master, ticket, opts) {
   /* A person's own setting wins over their role's, in both directions: it can
      switch them off when the role is on, and on when the role is off. Anything
      they have no answer for falls back to the role. */
+  const isCam = isCameraAlertTicket(ticket);
+  const cams = isCam && prefs.cameras && prefs.cameras.own ? prefs.cameras : null;   // null → same rules as any ticket
   const wants = (key, email) => {
     const ov = (prefs.people || {})[lc(email)] || null;
+    const allows = list => !Array.isArray(list) || list.includes(pri);
+    /* Camera tickets: the person's own camera answer, then the camera table.
+       Their ordinary settings can still quieten them there, but never add
+       camera mail the camera table doesn't give. */
+    if (isCam && (cams || (ov && ov.cam))) {
+      const mine = (ov && ov.cam) || { roles: {}, pri: {} };
+      const own = (ov && ov.roles) || {}, ownPri = (ov && ov.pri) || {};
+      const on = typeof mine.roles[event] === "boolean" ? mine.roles[event]
+        : cams ? !!(cams.roles[key] || {})[event] && own[event] !== false
+        : typeof own[event] === "boolean" ? own[event] : !!(prefs.roles[key] || {})[event];
+      if (!on) return false;
+      if (Array.isArray(mine.pri[event])) return allows(mine.pri[event]);
+      if (cams) return allows((cams.pri[key] || {})[event]) && allows(ownPri[event]);
+      return allows(Array.isArray(ownPri[event]) ? ownPri[event] : ((prefs.pri || {})[key] || {})[event]);
+    }
     const evOn = (ov && ov.roles && typeof ov.roles[event] === "boolean")
       ? ov.roles[event]
       : (prefs.roles[key] || {})[event];
@@ -221,6 +270,9 @@ function recipientsFor(master, ticket, opts) {
   put(ticket.createdBy, ticket.createdByName, "Reported by", "reporter");
   arr(ticket.guestWatchers).forEach(e => put(e, e, "On the thread", "watcher"));
 
+  if (cams) cams.alsoTo.forEach(e => put(e, e, "Camera alerts", null));
+  const alwaysTo = cams && !cams.always ? [] : prefs.alwaysTo;
+
   // Never tell someone about the thing they just did.
   if (opts.actorEmail) out.delete(lc(opts.actorEmail));
 
@@ -228,10 +280,10 @@ function recipientsFor(master, ticket, opts) {
      respects an empty list, so switching a priority off really does go quiet
      in testing instead of quietly still arriving. */
   if (prefs.testMode) {
-    if (!out.size && !prefs.alwaysTo.length) return [];
+    if (!out.size && !alwaysTo.length) return [];
     return prefs.testTo.map(e => ({ email: e, name: e, role: "Test" }));
   }
-  prefs.alwaysTo.forEach(e => { if (!out.has(e)) out.set(e, { email: e, name: e, role: "Always copied" }); });
+  alwaysTo.forEach(e => { if (!out.has(e)) out.set(e, { email: e, name: e, role: "Always copied" }); });
   if (opts.actorEmail) out.delete(lc(opts.actorEmail));
   return [...out.values()];
 }
@@ -1997,7 +2049,7 @@ module.exports = async (req, res) => {
         masterOk: true,
         ticketsSeen: Object.keys(master.maintenanceTickets || {}).length,
         prefsFound: !!(master.admins || {}).notifyPrefs,
-        prefs: { on: prefs0.on, testMode: prefs0.testMode, testTo: prefs0.testTo, alwaysTo: prefs0.alwaysTo, roles: prefs0.roles },
+        prefs: { on: prefs0.on, testMode: prefs0.testMode, testTo: prefs0.testTo, alwaysTo: prefs0.alwaysTo, roles: prefs0.roles, cameras: prefs0.cameras },
         overrides: Object.keys(prefs0.people || {}),
         reply: {
           enabled: !!cfg.replyDomain,
